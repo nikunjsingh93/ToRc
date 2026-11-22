@@ -36,10 +36,51 @@ New model family `inkling2` (Thinking Machines' Inkling 2 Mini, 128x1.8B MoE, th
   short-prompt write 20.3. llama-server b12588 direct, same prompts: write 19.2 (short), read 70.5 and write 12.5 at
   4k. Unsloth Studio gave the user ~10. Generation is bound by memory reads (more threads = faster: 8 threads 12.3,
   12 threads 16.2, 18 threads 18.9 before the padding trim).
-- Not done / next: the `dspark-Inkling-2-Mini-Q8_0.gguf` drafter (arch `dflash`, a 3-layer block drafter fed by target
-  layers 5, 23, 41, 48, block 8) for speculative decoding is the biggest remaining lever; an SMMLA NVFP4 kernel for
-  prompts (experts are ~65% of prompt time; the NEON kernel is half Q4_0's speed per byte); bf16/f16 KV caches; NPU/GPU
-  tiers, x86 NVFP4 kernel, vision (`<|content_image|>`), saved chats, thinking budgets (`think_budget` is ignored).
+- (Superseded by the second round below for what was "not done".)
+
+### Second round (same day): drafts, SMMLA, budgets, NPU, GPU, vision (uncommitted until asked)
+
+- DSpark drafter (`models/inkling/dspark.rs`, after llama.cpp `src/models/dspark.cpp` graph_inkling2 /
+  build_inkling2_head and `common/speculative.cpp`): converted `dspark-Inkling-2-Mini-Q8_0.torc` (0.37 GiB) next to the
+  model. `TORC_MTP_FILE` names it, `TORC_MTP` = most guesses (default 7), `TORC_MTP_PMIN` = confidence cutoff (default
+  0.85; it stops guessing at the first row below it). The model checks t + guesses in one pass
+  (`Inkling::forward_rows` with logits for every row and features of layers 5/23/41/48 for the drafter) and
+  `Inkling::keep(k)` rebuilds the conv states for the kept prefix. Head shortcut: the 7 rows go through the model's head
+  together, each row's markov correction only re-scores its top 64 tokens (exact head per row would cost ~31 ms).
+  Verified: with the drafter loaded but never guessing the reply is byte-identical to no drafter; with guessing, greedy
+  replies are identical to no-draft replies (blocks under 16 rows use the row-at-a-time f32 paths, `TILE_MIN`, so a
+  checked row has the same bits as a single step). Acceptance equals llama.cpp's on the same prompt (118 kept at n_max
+  3). Speed, alternated same session: 22-23 vs 17 tok/s (+33%); without the cutoff it was slower (checking 8 rows of a
+  128-expert MoE reads ~3x the experts; 8-row check ~152 ms vs 54 ms a step). llama.cpp itself is slower with this
+  drafter (16.8 vs 19.2).
+- `neon::gemm_nvfp4` (SMMLA, bit-identical to `nvfp4_matmul`, parity test `gemm_nvfp4_matches`): 171 vs 63 GMAC/s a
+  thread; prompt reading 92 / 93 / 83 tok/s (alice / 1k / 4k) from 75 / 69 / 65.
+- Thinking budgets: `c.think_budget` (low/medium/named) puts `<|end_message|>` in place of the next token once the
+  thinking block reaches it (also inside a drafted run). Tested: budget 60 -> 61 reasoning tokens, then the answer.
+- NPU (`TORC_NPU=1`): `npu::load(&w, 24, &[])` uploads attn_q/k/v/output/gate and `attn_rel` (added to npu.rs DENSE);
+  `prod_f` tries `npu::apply` first. Experts stay on the CPU (the tier's expert graph is SwiGLU). +6% at 4k (90.5 vs 85.4).
+- GPU (`TORC_GPU_ATTN=1`, `models/inkling/gpu.rs` + `gpu_attn.wgsl`): its own kernel, a workgroup per 4 tokens x KV head
+  (12 rows), keys/values in 16-key chunks in workgroup memory padded to 33 vec4 a row (without the padding, bank
+  conflicts made it 2x slower), online softmax from the sink, bias from the table in-shader. GPU takes the first share of
+  a prompt block (>= 32 tokens) while the CPU does the rest; share adapts (starts 0.4, settles ~0.39 here). Its own
+  copies of the caches (`rewound(pos0)` marks them stale). `TORC_GPU_STATS=1` prints submit/CPU/wait. Results: 4k 88.6
+  vs 81.3, 8k 82.3 vs 66.2 (CPU-only, same session). Answers unchanged.
+- Vision (`TORC_MMPROJ` = `mmproj-BF16.gguf`, downloaded from unsloth/Inkling-2-Mini-GGUF with the user's OK):
+  `models/inkling/vision.rs`, after llama.cpp mtmd inkling2v: pad to 40 px (raw -1 before the 0.5/0.5 normalisation),
+  scale down only past TORC_VISION_TOKENS rows, 20 px patches, bilinear (half-pixel) position table, CLS, pre-LN, 23
+  blocks with 2-D RoPE (adjacent pairs; q/k rows laid out at load for the (i, i+half) rotation), layer scales, GELU-erf,
+  2x2 merge, mm.1 / GELU / mm.2. The prompt holds `<|content_image|><|unused_200054|><|end_message|>` per image part
+  (chat.rs), the placeholder expanded to row ids (qwen vision registry, reused: `known`, `register`, `copy_row`);
+  image rows go into the model without token_embd_norm. Its own attention (the Qwen one needs a multiple of 4 rows).
+  Tested: test invoice image read exactly (text, colours, positions), 0.9-1.0 s to encode; a follow-up turn reused 291
+  of 301 tokens and answered from the image.
+- All on at once through the launcher settings (port 8085, supervisor): image turn + follow-up correct, drafts on.
+- Thermals: the user's laptop was under bedsheets during part of this; absolute numbers drift ~15% with heat, so every
+  comparison above was made back to back (A/B or A B B A). An A/B of this morning's build vs today's showed no
+  regression from the new code.
+- Not done / next: x86 NVFP4 kernels; bf16 KV caches (memory); GPU kernel for decode-time long contexts; the GPU share is
+  not saved in the tune file; `torc-golden`-style regression test for Inkling; vision for the drafter's anchor (never an
+  image, fine); saved chats on disk.
 
 ## Current State
 Branch `custom` (based on upstream v0.1.5, commit e93e4c0) builds on Windows ARM64 and runs the fork's four additions,

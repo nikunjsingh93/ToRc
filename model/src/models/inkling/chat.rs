@@ -51,11 +51,26 @@ pub fn prompt(c: &Chat, tok: &crate::tok::Tokenizer) -> String {
     // tokens)
     let d: &dyn Fn(&str) -> std::borrow::Cow<str> = &|t| tok.defuse(t, &[]);
     let (msgs, tools) = (defused(&c.msgs, d), defused_tools(&c.tools, d));
-    prompt_of(&msgs, &tools, effort_of(c))
+    prompt_of(&msgs, &tools, effort_of(c), images_on())
+}
+
+/// What stands for an image in the prompt: the template's own block, its placeholder token replaced by the image's
+/// rows before the model reads it (serve.rs).
+pub const IMAGE: &str = "<|unused_200054|>";
+
+static IMAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the vision tower is loaded (TORC_MMPROJ): only then does an image part get a block in the prompt.
+pub fn images_on() -> bool {
+    IMAGES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_images(on: bool) {
+    IMAGES.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The messages and tools in Inkling 2's format.
-pub fn prompt_of(msgs: &[Value], tools: &[Value], effort: &str) -> String {
+pub fn prompt_of(msgs: &[Value], tools: &[Value], effort: &str, images: bool) -> String {
     let mut s = String::new();
     if !tools.is_empty() {
         let specs: Vec<Value> = tools
@@ -116,9 +131,25 @@ pub fn prompt_of(msgs: &[Value], tools: &[Value], effort: &str) -> String {
         {
             s += &format!("{header}<|content_thinking|>{r}<|end_message|>");
         }
-        let content = text_of(m);
-        if !content.is_empty() || !(role == "assistant" && (calls.is_some() || reasoning.is_some())) {
-            s += &format!("{header}<|content_text|>{content}<|end_message|>");
+        match (&m["content"], role) {
+            // a user's or a tool's parts: a block each, text or image, as the template writes them
+            (Value::Array(parts), "user" | "tool") => {
+                for p in parts {
+                    if crate::vision::is_image_part(p) {
+                        if images {
+                            s += &format!("{header}<|content_image|>{IMAGE}<|end_message|>");
+                        }
+                    } else if let Some(t) = p["text"].as_str().or(p.as_str()) {
+                        s += &format!("{header}<|content_text|>{t}<|end_message|>");
+                    }
+                }
+            }
+            _ => {
+                let content = text_of(m);
+                if !content.is_empty() || !(role == "assistant" && (calls.is_some() || reasoning.is_some())) {
+                    s += &format!("{header}<|content_text|>{content}<|end_message|>");
+                }
+            }
         }
         if role == "assistant" {
             for tc in calls.into_iter().flatten() {
@@ -296,14 +327,14 @@ mod tests {
             "<|end_message|><|content_model_end_sampling|>",
             "<|message_tool|>get_weather<|content_text|>Sunny<|end_message|>",
         );
-        assert_eq!(prompt_of(&msgs, &tools, "0.9"), want);
+        assert_eq!(prompt_of(&msgs, &tools, "0.9", false), want);
     }
 
     #[test]
     fn plain_prompt() {
         let msgs = vec![json!({"role": "user", "content": "Hi"})];
         assert_eq!(
-            prompt_of(&msgs, &[], "0"),
+            prompt_of(&msgs, &[], "0", false),
             "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>\
              <|message_user|><|content_text|>Hi<|end_message|>"
         );

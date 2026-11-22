@@ -45,11 +45,12 @@ mod imp {
     /// The products put on the NPU, per layer: the dense set minus the router, which stays on the CPU so that the
     /// routing is exactly the CPU path's. (gemma4: its dense branch, ffn_gate / ffn_up / ffn_down, applied one product
     /// at a time, with GELU on the CPU)
-    const DENSE: [&str; 13] = [
+    const DENSE: [&str; 14] = [
         "attn_qkv.weight",
         "attn_gate.weight",
         "ssm_out.weight",
         "attn_q.weight",
+        "attn_rel.weight",
         "attn_k.weight",
         "attn_v.weight",
         "attn_output.weight",

@@ -132,6 +132,10 @@ Run from the repository root (PowerShell; `$env:USERPROFILE\.cargo\bin` must be 
   are not saved to disk, the registry keeps the last 32 images (see HANDOFF.md, Known Issues).
 - Two copies of the 35B (about 22-26 GB each with the NPU) do not fit in 48 GB with Windows; run one ToRc server at a
   time and close the desktop app's model before starting a launcher.
+- Inkling 2 drafts: checking k guesses reads the experts of k + 1 tokens (128 experts, 8 each), so a check of 8 costs
+  ~3 steps; drafting only pays with the confidence cutoff (`TORC_MTP_PMIN`). Keep blocks under `TILE_MIN` (16) on the
+  row-at-a-time paths, or drafted greedy replies stop matching undrafted ones.
+- Inkling 2 GPU kernel: workgroup memory rows must be padded (33 vec4) or bank conflicts halve its speed.
 - Inkling 2: the shared MoE code got `situ`, `gu_scale` and `ff_real` on MoeLayer (all off for other models). Its
   tests that touch the pool must hold `pool::one_caller()`, or the parallel test run crashes (STATUS_STACK_BUFFER_OVERRUN).
   The experts' padded rows (1152 -> 1280) are skipped when reading gate/up (`mats_trimmed`), worth ~7% of generation.
@@ -160,8 +164,10 @@ Run from the repository root (PowerShell; `$env:USERPROFILE\.cargo\bin` must be 
   kernels and the opt-in one-machine MTP (`TORC_MTP` + `TORC_MTP_FILE`) stay in the code. To bring it back: download the
   GGUF and its MTP GGUF, convert both with `torc convert-gguf`, and use the settings and numbers in HANDOFF.md.
 - Inkling 2 Mini (`Start ToRc Inkling-2-Mini.bat`, port 8085): arch `inkling2`, its own forward pass in
-  `model/src/models/inkling/` (CPU only), NVFP4 experts (this fork's Arm64 kernel). About 20 tokens/s writing, 65-75
-  reading; see HANDOFF.md. Source GGUF stays in the Hugging Face cache (`unsloth/Inkling-2-Mini-GGUF`).
+  `model/src/models/inkling/`, NVFP4 experts (this fork's Arm64 kernels, SDOT and SMMLA). The launcher turns on the
+  DSpark drafter (`dspark-Inkling-2-Mini-Q8_0.torc`), vision (`mmproj-BF16.gguf`), the NPU and GPU attention. About
+  22-23 tokens/s writing with drafts (17-20 without), 85-93 reading; see HANDOFF.md. Source GGUFs stay in the Hugging
+  Face cache (`unsloth/Inkling-2-Mini-GGUF`); the mmproj sits next to the model.
 - Ornith 1.5 35B (`Start ToRc Ornith-1.5-35B.bat`, port 8084): qwen35moe like the Qwen3.6 35B, Q4_K_M converted to `Documents\Models\Ornith-1.5-35B\Ornith-1.5-35B-Q4_K_M.torc` (20 GiB, both checks pass), with its BF16 mmproj for images. Tested live: 391 correct, an invoice image read fully with the right colours; MTP drafts on by default; about 68 tokens/s writing text, 60 with an image, no long-prompt timing taken.
 - Models are converted `.torc` files, each in its own folder under `%USERPROFILE%\Documents\Models\<model name>\` together
   with its mmproj GGUF (moved there from the upstream app's `models` folder on 2026-11-19; the vision projector stays a GGUF,

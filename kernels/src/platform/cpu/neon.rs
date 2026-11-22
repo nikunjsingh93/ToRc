@@ -2934,6 +2934,106 @@ unsafe fn nvfp4_dotv<const NV: usize>(w: *const u8, x: *const Groups32, nb: usiz
     }
 }
 
+/// Rows of NVFP4 against many vectors by SMMLA (pk is mmla_pack of the vectors): 4 rows (two 2 x 2 tiles) a pass.
+/// Each run of 16 gives its own exact integer sum (two SMMLA steps), and each (row, vector) keeps four accumulators,
+/// one per run position in the 64-weight block, stepped as nvfp4_matmul steps its lanes: acc_s = fma(d_w,s x d_x,
+/// sum_s, acc_s) block after block, then summed as (acc_0 + acc_1) + (acc_2 + acc_3) (its final add across lanes). The
+/// result has the same bits as nvfp4_matmul. rows must be a multiple of 4; the outputs go to y[v * y_stride + r].
+///
+/// # Safety
+/// FEAT_I8MM; w holds rows * row_bytes; pk is mmla_pack of nv vectors of nb groups; y is valid for writes at v *
+/// y_stride + r, and nothing else touches those elements during the call.
+#[target_feature(enable = "i8mm")]
+pub unsafe fn gemm_nvfp4(
+    w: &[u8],
+    row_bytes: usize,
+    rows: usize,
+    pk: &[Packed],
+    nv: usize,
+    nb: usize,
+    y: *mut f32,
+    y_stride: usize,
+) {
+    const B: usize = crate::NVFP4_BLOCK;
+    assert!(nv > 0 && rows.is_multiple_of(4) && row_bytes >= nb * 4 * B && pk.len() >= pack_len(nv, nb));
+    assert!(w.len() >= rows * row_bytes);
+    let np = nv.div_ceil(2);
+    unsafe {
+        let m15 = vdupq_n_u8(15);
+        let lv = vld1q_s8(crate::MXFP4_LEVELS.as_ptr());
+        // acc[(p * 4 + s) * 2 + t]: pair p, run position s, tile t
+        let mut stack = core::mem::MaybeUninit::<[float32x4_t; 1024]>::uninit();
+        let mut heap = Vec::new();
+        let acc: &mut [float32x4_t] = if np * 8 <= 1024 {
+            crate::zeroed_prefix(&mut stack, np * 8)
+        } else {
+            heap.resize(np * 8, vdupq_n_f32(0.0));
+            &mut heap
+        };
+        for r0 in (0..rows).step_by(4) {
+            acc.fill(vdupq_n_f32(0.0));
+            for b in 0..nb {
+                for kk in 0..4 {
+                    let at = |i: usize| w.as_ptr().add((r0 + i) * row_bytes + (b * 4 + kk) * B);
+                    // the four rows' run scales
+                    let sc: [[f32; 4]; 4] =
+                        core::array::from_fn(|i| core::array::from_fn(|s| crate::UE4M3_HALF[*at(i).add(s) as usize]));
+                    for half in 0..2 {
+                        let k = 2 * kk + half;
+                        // each row's runs 2 half and 2 half + 1 as two registers of levels (weights 0-15, 16-31)
+                        let lev: [(int8x16_t, int8x16_t); 4] = core::array::from_fn(|i| {
+                            let b16 = vld1q_u8(at(i).add(4 + 16 * half));
+                            let lo = vreinterpretq_u64_s8(vqtbl1q_s8(lv, vandq_u8(b16, m15)));
+                            let hi = vreinterpretq_u64_s8(vqtbl1q_s8(lv, vshrq_n_u8::<4>(b16)));
+                            (vreinterpretq_s8_u64(vzip1q_u64(lo, hi)), vreinterpretq_s8_u64(vzip2q_u64(lo, hi)))
+                        });
+                        let mut a = [[vdupq_n_s8(0); 4]; 2];
+                        let mut dk = [[vdupq_n_f32(0.0); 2]; 2];
+                        for t in 0..2 {
+                            let (i, j) = (2 * t, 2 * t + 1);
+                            let (x0, x1) = pair64(lev[i].0, lev[j].0);
+                            let (x2, x3) = pair64(lev[i].1, lev[j].1);
+                            a[t] = [x0, x1, x2, x3];
+                            for u in 0..2 {
+                                let s = 2 * half + u;
+                                let v = [sc[i][s], sc[i][s], sc[j][s], sc[j][s]];
+                                dk[t][u] = vld1q_f32(v.as_ptr());
+                            }
+                        }
+                        for p in 0..np {
+                            let q = pk.get_unchecked((p * nb + b) * 8 + k);
+                            for t in 0..2 {
+                                let s0 = smmla(smmla(vdupq_n_s32(0), a[t][0], q.b[0]), a[t][1], q.b[1]);
+                                let s1 = smmla(smmla(vdupq_n_s32(0), a[t][2], q.b[2]), a[t][3], q.b[3]);
+                                let c0 = acc.as_mut_ptr().add((p * 4 + 2 * half) * 2 + t);
+                                *c0 = vfmaq_f32(*c0, vmulq_f32(dk[t][0], q.d), vcvtq_f32_s32(s0));
+                                let c1 = acc.as_mut_ptr().add((p * 4 + 2 * half + 1) * 2 + t);
+                                *c1 = vfmaq_f32(*c1, vmulq_f32(dk[t][1], q.d), vcvtq_f32_s32(s1));
+                            }
+                        }
+                    }
+                }
+            }
+            for p in 0..np {
+                let (v0, v1) = (2 * p, 2 * p + 1);
+                for t in 0..2 {
+                    let a = |s: usize| acc[(p * 4 + s) * 2 + t];
+                    let r = vaddq_f32(vaddq_f32(a(0), a(1)), vaddq_f32(a(2), a(3)));
+                    let mut o = [0.0f32; 4];
+                    vst1q_f32(o.as_mut_ptr(), r);
+                    let row = r0 + 2 * t;
+                    *y.add(v0 * y_stride + row) = o[0];
+                    *y.add(v0 * y_stride + row + 1) = o[2];
+                    if v1 < nv {
+                        *y.add(v1 * y_stride + row) = o[1];
+                        *y.add(v1 * y_stride + row + 1) = o[3];
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// q6k_dot_rows' pass: R rows (at w, w + row_bytes, ..) into y[0..R].
 #[inline]
 #[target_feature(enable = "dotprod")]

@@ -79,6 +79,15 @@ pub fn register(hash: [u8; 32], img: Arc<ImageRows>) -> Vec<u32> {
     (0..n as u32).map(|k| ROW_BIT | prefix << 12 | k).collect()
 }
 
+/// The ids of an image already encoded (the same bytes), while the registry still holds it.
+pub fn known(hash: [u8; 32]) -> Option<Vec<u32>> {
+    let img = {
+        let reg = REG.lock().unwrap_or_else(|p| p.into_inner());
+        reg.iter().find(|e| e.hash == hash).map(|e| e.img.clone())
+    }?;
+    Some(register(hash, img))
+}
+
 fn lookup(id: u32) -> Option<(Arc<ImageRows>, usize)> {
     let reg = REG.lock().unwrap_or_else(|p| p.into_inner());
     let prefix = (id & !ROW_BIT) >> 12;
@@ -466,7 +475,7 @@ fn merge_order(gh: usize, gw: usize, m: usize) -> (Vec<usize>, Vec<usize>) {
     (rows, cols)
 }
 
-fn bf16(x: u16) -> f32 {
+pub(crate) fn bf16(x: u16) -> f32 {
     f32::from_bits((x as u32) << 16)
 }
 
@@ -505,7 +514,7 @@ fn layer_norm(x: &[f32], d: usize, w: &[f32], b: &[f32], out: &mut [f32]) {
 }
 
 /// a += b, across the pool.
-fn add_into(a: &mut [f32], b: &[f32]) {
+pub(crate) fn add_into(a: &mut [f32], b: &[f32]) {
     par_pieces(a, 1 << 14, &|off, piece| {
         for (x, y) in piece.iter_mut().zip(&b[off..]) {
             *x += y;
@@ -522,12 +531,12 @@ fn gelu_all(a: &mut [f32]) {
 // products
 
 /// out (n x m) = x (n x k) * w^T + bias, with w as f32 rows.
-fn linear_f32(x: &[f32], n: usize, k: usize, w: &[f32], m: usize, bias: &[f32], out: &mut [f32]) {
+pub(crate) fn linear_f32(x: &[f32], n: usize, k: usize, w: &[f32], m: usize, bias: &[f32], out: &mut [f32]) {
     gemm(x, n, k, m, bias, out, &|r0, r1, buf: &mut [f32]| buf[..(r1 - r0) * k].copy_from_slice(&w[r0 * k..r1 * k]));
 }
 
 /// out (n x m) = x (n x k) * w^T + bias, with w as BF16 (ty 30) or F16 rows.
-fn linear_16(x: &[f32], n: usize, k: usize, w: &[u16], ty: u32, m: usize, bias: &[f32], out: &mut [f32]) {
+pub(crate) fn linear_16(x: &[f32], n: usize, k: usize, w: &[u16], ty: u32, m: usize, bias: &[f32], out: &mut [f32]) {
     gemm(x, n, k, m, bias, out, &|r0, r1, buf: &mut [f32]| {
         for (d, s) in buf.iter_mut().zip(&w[r0 * k..r1 * k]) {
             *d = if ty == 30 { bf16(*s) } else { f16(*s) };
@@ -643,7 +652,7 @@ fn tile(xs: &[&[f32]; 4], ws: &[&[f32]; 4]) -> [[f32; 4]; 4] {
 
 /// Full attention over all n patches, per head, from the fused qkv rows (q, k, v each nh * hd wide). q and k are rotated
 /// first (pairs i, i + hd / 2, with each patch's table).
-fn attention(qkv: &[f32], n: usize, nh: usize, hd: usize, rope: &[(Vec<f32>, Vec<f32>)], out: &mut [f32]) {
+pub(crate) fn attention(qkv: &[f32], n: usize, nh: usize, hd: usize, rope: &[(Vec<f32>, Vec<f32>)], out: &mut [f32]) {
     let d = nh * hd;
     let half = hd / 2;
     // head-major copies, rotated: [head][patch][hd]
@@ -741,7 +750,7 @@ fn attention(qkv: &[f32], n: usize, nh: usize, hd: usize, rope: &[(Vec<f32>, Vec
 static ATT_NS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Runs f(offset, piece) over `out` cut into pieces of `unit` values (the last may be shorter), across the pool.
-fn par_pieces(out: &mut [f32], unit: usize, f: &(dyn Fn(usize, &mut [f32]) + Sync)) {
+pub(crate) fn par_pieces(out: &mut [f32], unit: usize, f: &(dyn Fn(usize, &mut [f32]) + Sync)) {
     let len = out.len();
     let p = crate::pool::SyncPtr::new(out);
     crate::pool::par_for(len.div_ceil(unit), &|i| {

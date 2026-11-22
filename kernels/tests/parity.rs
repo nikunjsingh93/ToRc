@@ -1396,3 +1396,55 @@ fn bench_nvfp4() {
         }
     }
 }
+
+/// gemm_nvfp4 (SMMLA) gives the same bits as nvfp4_matmul, for odd and even vector counts and several shapes.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn gemm_nvfp4_matches() {
+    if !native() || !std::arch::is_aarch64_feature_detected!("i8mm") {
+        return;
+    }
+    let mut rng = Rng(79);
+    for (nb, rows) in [(1usize, 4usize), (3, 64), (8, 36)] {
+        let (w, rb) = weights(&mut rng, 40, rows, nb);
+        for nv in [1usize, 2, 3, 4, 5, 8, 16, 17] {
+            let xq = quantized(&mut rng, nv, nb);
+            let want = bits(&matmul(40, &w, rb, rows, xq.view(), nv));
+            let mut pk = vec![kernels::neon::Packed::default(); kernels::neon::pack_len(nv, nb)];
+            kernels::neon::mmla_pack(xq.view().g, nv, &mut pk);
+            let mut y = vec![0f32; nv * rows];
+            // SAFETY: I8MM checked; rows a multiple of 4; y holds nv x rows
+            unsafe { kernels::neon::gemm_nvfp4(&w, rb, rows, &pk, nv, nb, y.as_mut_ptr(), rows) };
+            assert_eq!(bits(&y), want, "nb {nb} rows {rows} nv {nv}");
+        }
+    }
+}
+
+/// gemm_nvfp4 against nvfp4_matmul over 32 vectors, one thread, in G multiply-adds a second
+/// (cargo test --release -p torc-kernels --test parity bench_gemm_nvfp4 -- --ignored --nocapture).
+#[cfg(target_arch = "aarch64")]
+#[test]
+#[ignore]
+fn bench_gemm_nvfp4() {
+    let mut rng = Rng(83);
+    let (rows, nb, nv) = (1280usize, 9usize, 32usize);
+    let (w, rb) = weights(&mut rng, 40, rows, nb);
+    let xq = quantized(&mut rng, nv, nb);
+    let mut pk = vec![kernels::neon::Packed::default(); kernels::neon::pack_len(nv, nb)];
+    kernels::neon::mmla_pack(xq.view().g, nv, &mut pk);
+    let mut y = vec![0f32; nv * rows];
+    let reps = 20;
+    let macs = (rows * nb * QK * nv * reps) as f64;
+    let t0 = std::time::Instant::now();
+    for _ in 0..reps {
+        // SAFETY: as in gemm_nvfp4_matches
+        unsafe { kernels::neon::nvfp4_matmul(&w, rb, rows, xq.view().g, nv, y.as_mut_ptr(), rows) };
+    }
+    println!("sdot: {:.1} GMAC/s", macs / t0.elapsed().as_secs_f64() / 1e9);
+    let t0 = std::time::Instant::now();
+    for _ in 0..reps {
+        // SAFETY: as above
+        unsafe { kernels::neon::gemm_nvfp4(&w, rb, rows, &pk, nv, nb, y.as_mut_ptr(), rows) };
+    }
+    println!("smmla: {:.1} GMAC/s", macs / t0.elapsed().as_secs_f64() / 1e9);
+}

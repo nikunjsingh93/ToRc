@@ -213,15 +213,15 @@ struct PLayer {
 
 /// A pass layer's attention cache: keys and values (f32) for each KV head, `cap` rows a head. A window layer's rows
 /// are a ring (position p in row p % cap); a full-attention layer's are positional.
-struct Kv {
-    cap: usize,
-    ring: bool,
-    k: Vec<f32>,
-    v: Vec<f32>,
+pub(super) struct Kv {
+    pub(super) cap: usize,
+    pub(super) ring: bool,
+    pub(super) k: Vec<f32>,
+    pub(super) v: Vec<f32>,
 }
 
 impl Kv {
-    fn row(&self, pos: usize) -> usize {
+    pub(super) fn row(&self, pos: usize) -> usize {
         if self.ring { pos % self.cap } else { pos }
     }
 }
@@ -233,6 +233,14 @@ struct Conv {
     v: Vec<f32>,
     a: Vec<f32>,
     f: Vec<f32>,
+}
+
+/// A verified block's convolution inputs (row by row) and the states before it, so keep() can stop after any row.
+struct Blk {
+    pos0: usize,
+    n: usize,
+    before: Vec<Conv>,
+    inputs: Vec<Conv>,
 }
 
 /// The time spent in each phase of forward, summed over calls (TORC_PROF=1).
@@ -268,7 +276,7 @@ pub fn report() {
 
 /// The rows of a window layer's ring beyond the window: the longest block (MAX_BLOCK) plus how far back rewind() may go.
 pub const MAX_BLOCK: usize = 1024;
-const REWIND: usize = 2048;
+pub(super) const REWIND: usize = 2048;
 
 pub struct Inkling {
     pub h: InkHp,
@@ -289,15 +297,17 @@ pub struct Inkling {
     marks: Vec<(usize, Vec<Conv>)>,
     /// the single-token expert path's buffers
     scratch: Scratch,
+    /// the last block read by forward_rows with features (a verification), for keep()
+    blk: Option<Blk>,
 }
 
 /// Runs f(i) for i in 0..n: on this thread for a single item, else over the pool (each item writes only its own rows).
-fn each(n: usize, f: &(dyn Fn(usize) + Sync)) {
+pub(super) fn each(n: usize, f: &(dyn Fn(usize) + Sync)) {
     if n < 2 { (0..n).for_each(f) } else { crate::pool::par_for(n, f) }
 }
 
 /// rms_norm without a weight.
-fn rms_plain(out: &mut [f32], x: &[f32], eps: f32) {
+pub(super) fn rms_plain(out: &mut [f32], x: &[f32], eps: f32) {
     let ss = kops::dot_f32(x, x);
     let s = 1.0 / (ss / x.len() as f32 + eps).sqrt();
     for (o, &v) in out.iter_mut().zip(x) {
@@ -305,10 +315,14 @@ fn rms_plain(out: &mut [f32], x: &[f32], eps: f32) {
     }
 }
 
+/// The smallest block whose f32 products and attention go by 4 x 4 tiles. Smaller blocks (a reply step, a check of
+/// drafted tokens) take the row-at-a-time paths, so each row has the same bits however many rows are read with it.
+const TILE_MIN: usize = 16;
+
 /// The 16 dot products of a[r] and b[c] (r, c < 4) over their first len numbers (len a multiple of 4): each pass
 /// loads 4 numbers of every row once for 16 multiply-adds.
 #[inline]
-fn dot4x4(a: [&[f32]; 4], b: [&[f32]; 4], len: usize) -> [[f32; 4]; 4] {
+pub(super) fn dot4x4(a: [&[f32]; 4], b: [&[f32]; 4], len: usize) -> [[f32; 4]; 4] {
     assert!(len.is_multiple_of(4) && a.iter().chain(b.iter()).all(|v| v.len() >= len));
     #[cfg(target_arch = "aarch64")]
     // SAFETY: NEON is part of every ARM64 target; every load reads 4 numbers below len, inside each slice (asserted)
@@ -377,7 +391,7 @@ fn clip(v: &mut [f32], scale: Option<&[f32]>, limit: f32) {
 }
 
 /// The n x d rows of x quantised.
-fn quant(x: &[f32], n: usize, d: usize) -> Q8 {
+pub(super) fn quant(x: &[f32], n: usize, d: usize) -> Q8 {
     let nb = d / QK;
     let mut q = Q8::new(n * nb);
     let qp = crate::pool::Q8Ptr::new(q.view_mut());
@@ -388,9 +402,9 @@ fn quant(x: &[f32], n: usize, d: usize) -> Q8 {
 
 /// y (n x rows) = x (n x cols) times the f32 matrix m (rows x cols).
 /// Items of 8 rows for every token, so a single token's product is spread over the pool too.
-fn matvec_f32(m: &[f32], rows: usize, x: &[f32], n: usize, y: &mut [f32]) {
+pub(super) fn matvec_f32(m: &[f32], rows: usize, x: &[f32], n: usize, y: &mut [f32]) {
     let cols = m.len() / rows;
-    if n >= 4 && cols.is_multiple_of(4) {
+    if n >= TILE_MIN && cols.is_multiple_of(4) {
         return gemm_nt(x, n, m, rows, cols, y);
     }
     let per = rows.div_ceil(8);
@@ -407,7 +421,16 @@ fn matvec_f32(m: &[f32], rows: usize, x: &[f32], n: usize, y: &mut [f32]) {
 
 /// The quantised products of n tokens: one vector's own kernels for a single token, the multi-vector ones otherwise
 /// (each row the same dot product either way).
-fn prod(jobs: &mut [(Mat, &mut [f32])], x: kernels::Q8s, n: usize) {
+/// The products of n f32 rows x (n x cols): on the NPU for a big enough prompt block when the tier is up and holds every
+/// matrix (TORC_NPU=1), else quantised and on the CPU as prod.
+fn prod_f(jobs: &mut [(Mat, &mut [f32])], x: &[f32], n: usize) {
+    if !crate::npu::apply(jobs, x, n) {
+        let cols = jobs[0].0.cols;
+        prod(jobs, quant(x, n, cols).view(), n);
+    }
+}
+
+pub(super) fn prod(jobs: &mut [(Mat, &mut [f32])], x: kernels::Q8s, n: usize) {
     if n == 1 { crate::moe::apply_group(jobs, x) } else { apply_group_multi(jobs, x, n) }
 }
 
@@ -451,7 +474,7 @@ fn control(cur: &mut [f32], msg: &[f32], c: &Ctl, d: usize, n: usize, eps: f32) 
     }
     let mut hv = vec![0.0f32; n * rank];
     matvec_f32(&c.down, rank, &cat, n, &mut hv);
-    if n >= 4 {
+    if n >= TILE_MIN {
         let (mut g, mut f) = (vec![0.0f32; n * d], vec![0.0f32; n * d]);
         matvec_f32(&c.gain, d, &hv, n, &mut g);
         matvec_f32(&c.forget, d, &hv, n, &mut f);
@@ -616,6 +639,9 @@ impl Inkling {
                 f: vec![0.0; p * h.d],
             });
         }
+        // TORC_NPU=1 (ARM64 Windows): the dense attention products of big prompt blocks go on the NPU (npu.rs). No
+        // experts: the tier's expert graph is SwiGLU, and these are SITU
+        crate::npu::load(&w, h.n_phys as u32, &[]);
         let ff_max = (0..h.n_phys).map(|l| w.layer_experts(layers[l].moe.group).width as usize).max().unwrap_or(QK);
         let scratch = Scratch::new(h.n_expert, h.d, ff_max);
         let g = |s: &str| -> Result<Vec<f32>> { w.need(s)?.f32s() };
@@ -640,11 +666,44 @@ impl Inkling {
             hi: 0,
             marks: Vec::new(),
             scratch,
+            blk: None,
         })
     }
 
     pub fn n_vocab(&self) -> usize {
         self.h.n_vocab
+    }
+
+    /// A token's embedding as the first layer sees it (normalised by token_embd_norm).
+    pub fn embed(&self, tok: u32) -> Result<Vec<f32>> {
+        let emb = self.w.need("token_embd.weight")?;
+        let rb = emb.row_bytes();
+        if tok as usize >= emb.shape().1 {
+            return err("token out of range");
+        }
+        let mut row = vec![0.0f32; self.h.d];
+        kops::dequantize(emb.t.ty, &emb.data[tok as usize * rb..(tok as usize + 1) * rb], &mut row);
+        let mut x = vec![0.0f32; self.h.d];
+        rms_norm(&mut x, &row, &self.tok_norm, self.h.eps);
+        Ok(x)
+    }
+
+    /// The head's raw products (before the soft cap) of m rows of x: m x n_vocab_pad.
+    pub fn head(&self, x: &[f32], m: usize) -> Result<Vec<f32>> {
+        let head = self.w.need("output.weight")?;
+        let xq = quant(x, m, self.h.d);
+        let mut out = vec![0.0f32; m * self.h.n_vocab_pad];
+        prod(&mut [(Mat::of(&head), &mut out[..])], xq.view(), m);
+        Ok(out)
+    }
+
+    /// One row of the head (token t's) times x, in f32 over the dequantised row.
+    pub fn head_row(&self, t: u32, x: &[f32]) -> Result<f32> {
+        let head = self.w.need("output.weight")?;
+        let rb = head.row_bytes();
+        let mut row = vec![0.0f32; self.h.d];
+        kops::dequantize(head.t.ty, &head.data[t as usize * rb..(t as usize + 1) * rb], &mut row);
+        Ok(kops::dot_f32(&row, x))
     }
 
     /// The next position (the tokens the model has read).
@@ -696,12 +755,63 @@ impl Inkling {
 
     /// n tokens (1 <= n <= MAX_BLOCK) at the model's position: writes the last one's logits (n_vocab) into logits.
     pub fn forward(&mut self, tokens: &[u32], logits: &mut [f32]) -> Result<()> {
+        self.forward_rows(tokens, 1, &[], &mut Vec::new(), logits)
+    }
+
+    /// Goes back to the first k tokens of the last block read with features (a verification): the convolution states
+    /// are rebuilt from the block's saved inputs, and the caches' later rows are simply written again later.
+    pub fn keep(&mut self, k: usize) -> Result<()> {
+        let Some(b) = self.blk.take() else { return err("keep: no block to go back into") };
+        if k > b.n || self.pos != b.pos0 + b.n {
+            return err("keep: the block is not the last one read");
+        }
+        let past = self.h.n_conv - 1;
+        let tail = |before: &[f32], inp: &[f32], st: &mut [f32]| {
+            let ch = before.len() / past;
+            let mut all = before.to_vec();
+            all.extend_from_slice(&inp[..k * ch]);
+            st.copy_from_slice(&all[all.len() - past * ch..]);
+        };
+        for ((c, bf), ip) in self.conv.iter_mut().zip(&b.before).zip(&b.inputs) {
+            tail(&bf.k, &ip.k, &mut c.k);
+            tail(&bf.v, &ip.v, &mut c.v);
+            tail(&bf.a, &ip.a, &mut c.a);
+            tail(&bf.f, &ip.f, &mut c.f);
+        }
+        self.pos = b.pos0 + k;
+        let p = self.pos;
+        self.marks.retain(|m| m.0 <= p);
+        Ok(())
+    }
+
+    /// n tokens at the model's position, with the logits of the last `out_rows` of them (out_rows x n_vocab into
+    /// logits) and, for each layer in `feat_layers`, every token's input to that layer (the file's layer count names
+    /// the normalised output): feats is n x feat_layers.len() x d. With features, the block's convolution inputs are
+    /// kept so that keep() can stop after any of its tokens.
+    pub fn forward_rows(
+        &mut self,
+        tokens: &[u32],
+        out_rows: usize,
+        feat_layers: &[usize],
+        feats: &mut Vec<f32>,
+        logits: &mut [f32],
+    ) -> Result<()> {
         let h = self.h.clone();
         let n = tokens.len();
         let pos0 = self.pos;
-        if n == 0 || n > MAX_BLOCK || pos0 + n > self.n_ctx as usize {
+        if n == 0 || n > MAX_BLOCK || pos0 + n > self.n_ctx as usize || out_rows == 0 || out_rows > n {
             return err("position past the context (or an empty or too long block)");
         }
+        // the GPU's copies of the caches are stale from here on (this block writes from pos0)
+        #[cfg(feature = "gpu")]
+        super::gpu::rewound(pos0);
+        let nf = feat_layers.len();
+        // a verification (several rows of logits) keeps its convolution inputs for keep()
+        let capture = nf > 0 && out_rows > 1;
+        feats.clear();
+        feats.resize(n * nf * h.d, 0.0);
+        let mut taken: Vec<Conv> = Vec::new();
+        let before = if capture { self.conv.clone() } else { Vec::new() };
         // a reply step: the decode width (pool::Width); a prompt block keeps every thread
         let _w = (n <= 16).then(crate::pool::Width::decode);
         let (d, nh, nkv, hd, nc) = (h.d, h.n_head, h.n_kv, h.hd, h.n_conv);
@@ -714,6 +824,13 @@ impl Inkling {
         {
             let mut row = vec![0.0f32; d];
             for (t, &tok) in tokens.iter().enumerate() {
+                // an image's row goes in as the tower made it (not normalised, as llama.cpp feeds embeddings)
+                if crate::vision::is_row(tok) {
+                    if !crate::vision::copy_row(tok, &mut x[t * d..(t + 1) * d]) {
+                        return err("an image in the prompt is no longer known (send it again)");
+                    }
+                    continue;
+                }
                 if tok as usize >= nv {
                     return err("token out of range");
                 }
@@ -766,6 +883,14 @@ impl Inkling {
                 }
             }
             let _ = core;
+            if let Some(f) = feat_layers.iter().position(|&l| l == il) {
+                for t in 0..n {
+                    feats[(t * nf + f) * d..(t * nf + f + 1) * d].copy_from_slice(&x[t * d..(t + 1) * d]);
+                }
+            }
+            if capture {
+                taken.push(Conv { k: Vec::new(), v: Vec::new(), a: Vec::new(), f: Vec::new() });
+            }
             let ly = &self.layers[ip];
             let swa = h.swa[il];
             let inp_sa = x.clone();
@@ -812,19 +937,16 @@ impl Inkling {
                     self.w.layer(lw, "attn_rel.weight")?,
                 );
                 let (tk, tv) = (self.w.layer(lw, "attn_k.weight")?, self.w.layer(lw, "attn_v.weight")?);
-                let xq0 = quant(&inputs[0], n, d);
                 if three {
-                    prod(
+                    prod_f(
                         &mut [(Mat::of(&tq), &mut q[..]), (Mat::of(&tg), &mut gate[..]), (Mat::of(&tr), &mut r[..])],
-                        xq0.view(),
+                        &inputs[0],
                         n,
                     );
-                    let xq1 = quant(&inputs[1], n, d);
-                    prod(&mut [(Mat::of(&tk), &mut k[..])], xq1.view(), n);
-                    let xq2 = quant(&inputs[2], n, d);
-                    prod(&mut [(Mat::of(&tv), &mut v[..])], xq2.view(), n);
+                    prod_f(&mut [(Mat::of(&tk), &mut k[..])], &inputs[1], n);
+                    prod_f(&mut [(Mat::of(&tv), &mut v[..])], &inputs[2], n);
                 } else {
-                    prod(
+                    prod_f(
                         &mut [
                             (Mat::of(&tq), &mut q[..]),
                             (Mat::of(&tg), &mut gate[..]),
@@ -832,7 +954,7 @@ impl Inkling {
                             (Mat::of(&tk), &mut k[..]),
                             (Mat::of(&tv), &mut v[..]),
                         ],
-                        xq0.view(),
+                        &inputs[0],
                         n,
                     );
                 }
@@ -841,6 +963,10 @@ impl Inkling {
             matvec_f32(&ly.sink, nh, &inputs[0], n, &mut sinks);
             lap.lap(2);
             // 3. the key and value convolutions (with the dynamic taps on full-attention layers), clipping and norms
+            if capture {
+                taken[il].k = k.clone();
+                taken[il].v = v.clone();
+            }
             {
                 let st = &mut self.conv[il];
                 if swa {
@@ -907,110 +1033,145 @@ impl Inkling {
                 let scale = 1.0 / (hd as f32).sqrt();
                 let grp = nh / nkv;
                 let (q, r, sinks) = (&q, &r, &sinks);
-                if n >= 4 {
-                    // a block of tokens: tiles of 4 tokens x the query heads of one KV head, their scores in 4 x 4
-                    // products, each row then masked to its own positions
-                    let tt = 4;
-                    let ntile = n.div_ceil(tt);
-                    crate::pool::par_for(nkv * ntile, &|i| {
-                        let (g, t0) = (i / ntile, i % ntile * tt);
-                        let t1 = (t0 + tt).min(n);
-                        let rows: Vec<(usize, usize)> =
-                            (t0..t1).flat_map(|t| (g * grp..(g + 1) * grp).map(move |hh| (t, hh))).collect();
-                        let first_of = |p: usize| if swa { (p + 1).saturating_sub(h.window) } else { 0 };
-                        let (lo, hi) = (first_of(pos0 + t0), pos0 + t1 - 1);
-                        let nk = hi - lo + 1;
-                        let key = |j: usize| {
-                            let at = (g * c.cap + c.row(lo + j.min(nk - 1))) * hd;
-                            &c.k[at..at + hd]
-                        };
-                        let qrow = |ri: usize| {
-                            let (t, hh) = rows[ri.min(rows.len() - 1)];
-                            &q[t * qd + hh * hd..t * qd + (hh + 1) * hd]
-                        };
-                        let nrow = rows.len();
-                        let mut sc = vec![0.0f32; nrow.div_ceil(4) * 4 * nk];
-                        for r0 in (0..nrow).step_by(4) {
-                            let qa: [&[f32]; 4] = core::array::from_fn(|x| qrow(r0 + x));
-                            for j0 in (0..nk).step_by(4) {
-                                let kb: [&[f32]; 4] = core::array::from_fn(|x| key(j0 + x));
-                                let s4 = dot4x4(qa, kb, hd);
-                                for (x, sx) in s4.iter().enumerate() {
-                                    for (y, &v) in sx.iter().enumerate() {
-                                        if j0 + y < nk {
-                                            sc[(r0 + x) * nk + j0 + y] = v;
+                // tokens t_lo..t_hi of the block on the CPU (the GPU may take the first ones, gpu.rs)
+                let cpu_att = |t_lo: usize, t_hi: usize| {
+                    if n >= TILE_MIN {
+                        // a block of tokens: tiles of 4 tokens x the query heads of one KV head, their scores in 4 x 4
+                        // products, each row then masked to its own positions
+                        let tt = 4;
+                        let ntile = (t_hi - t_lo).div_ceil(tt);
+                        crate::pool::par_for(nkv * ntile, &|i| {
+                            let (g, t0) = (i / ntile, t_lo + i % ntile * tt);
+                            let t1 = (t0 + tt).min(t_hi);
+                            let rows: Vec<(usize, usize)> =
+                                (t0..t1).flat_map(|t| (g * grp..(g + 1) * grp).map(move |hh| (t, hh))).collect();
+                            let first_of = |p: usize| if swa { (p + 1).saturating_sub(h.window) } else { 0 };
+                            let (lo, hi) = (first_of(pos0 + t0), pos0 + t1 - 1);
+                            let nk = hi - lo + 1;
+                            let key = |j: usize| {
+                                let at = (g * c.cap + c.row(lo + j.min(nk - 1))) * hd;
+                                &c.k[at..at + hd]
+                            };
+                            let qrow = |ri: usize| {
+                                let (t, hh) = rows[ri.min(rows.len() - 1)];
+                                &q[t * qd + hh * hd..t * qd + (hh + 1) * hd]
+                            };
+                            let nrow = rows.len();
+                            let mut sc = vec![0.0f32; nrow.div_ceil(4) * 4 * nk];
+                            for r0 in (0..nrow).step_by(4) {
+                                let qa: [&[f32]; 4] = core::array::from_fn(|x| qrow(r0 + x));
+                                for j0 in (0..nk).step_by(4) {
+                                    let kb: [&[f32]; 4] = core::array::from_fn(|x| key(j0 + x));
+                                    let s4 = dot4x4(qa, kb, hd);
+                                    for (x, sx) in s4.iter().enumerate() {
+                                        for (y, &v) in sx.iter().enumerate() {
+                                            if j0 + y < nk {
+                                                sc[(r0 + x) * nk + j0 + y] = v;
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                        for (ri, &(t, hh)) in rows.iter().enumerate() {
+                            for (ri, &(t, hh)) in rows.iter().enumerate() {
+                                let p = pos0 + t;
+                                let first = first_of(p);
+                                let rv = &r[(t * nh + hh) * nr..(t * nh + hh + 1) * nr];
+                                let span = (p - first + 1).min(extent);
+                                let bias: Vec<f32> = (0..span)
+                                    .map(|dd| kops::dot_f32(&ly.rel_bias[dd * nr..(dd + 1) * nr], rv))
+                                    .collect();
+                                let sink = sinks[t * nh + hh];
+                                // this row's keys are first..=p
+                                let s = &mut sc[ri * nk + (first - lo)..ri * nk + (p - lo) + 1];
+                                let mut mx = sink;
+                                for (j, sj) in s.iter_mut().enumerate() {
+                                    let dist = p - first - j;
+                                    *sj = *sj * scale + if dist < span { bias[dist] } else { 0.0 };
+                                    mx = mx.max(*sj);
+                                }
+                                let mut den = (sink - mx).exp();
+                                for sj in s.iter_mut() {
+                                    *sj = (*sj - mx).exp();
+                                    den += *sj;
+                                }
+                                // SAFETY: item i owns the heads of KV head g in tokens t0..t1 of att
+                                let o = unsafe { ap.slice(t * qd + hh * hd, hd) };
+                                for (j, &e) in s.iter().enumerate() {
+                                    let at = (g * c.cap + c.row(first + j)) * hd;
+                                    kops::axpy_f32(o, e / den, &c.v[at..at + hd]);
+                                }
+                            }
+                        });
+                    } else {
+                        crate::pool::par_for((t_hi - t_lo) * nh, &|i| {
+                            let (t, hh) = (t_lo + i / nh, i % nh);
+                            let g = hh / grp;
                             let p = pos0 + t;
-                            let first = first_of(p);
+                            let first = if swa { (p + 1).saturating_sub(h.window) } else { 0 };
+                            let qv = &q[t * qd + hh * hd..t * qd + (hh + 1) * hd];
                             let rv = &r[(t * nh + hh) * nr..(t * nh + hh + 1) * nr];
+                            // the bias for each distance the layer covers (0 beyond the table)
                             let span = (p - first + 1).min(extent);
                             let bias: Vec<f32> =
                                 (0..span).map(|dd| kops::dot_f32(&ly.rel_bias[dd * nr..(dd + 1) * nr], rv)).collect();
                             let sink = sinks[t * nh + hh];
-                            // this row's keys are first..=p
-                            let s = &mut sc[ri * nk + (first - lo)..ri * nk + (p - lo) + 1];
+                            let mut s = vec![0.0f32; p - first + 1];
                             let mut mx = sink;
                             for (j, sj) in s.iter_mut().enumerate() {
-                                let dist = p - first - j;
-                                *sj = *sj * scale + if dist < span { bias[dist] } else { 0.0 };
+                                let kp = first + j;
+                                let at = (g * c.cap + c.row(kp)) * hd;
+                                let dist = p - kp;
+                                let b = if dist < span { bias[dist] } else { 0.0 };
+                                *sj = kops::dot_f32(qv, &c.k[at..at + hd]) * scale + b;
                                 mx = mx.max(*sj);
                             }
                             let mut den = (sink - mx).exp();
-                            for sj in s.iter_mut() {
-                                *sj = (*sj - mx).exp();
-                                den += *sj;
-                            }
-                            // SAFETY: item i owns the heads of KV head g in tokens t0..t1 of att
+                            // SAFETY: item i owns head hh of token t's row of att
                             let o = unsafe { ap.slice(t * qd + hh * hd, hd) };
-                            for (j, &e) in s.iter().enumerate() {
+                            for (j, sj) in s.iter().enumerate() {
+                                let e = (sj - mx).exp();
+                                den += e;
                                 let at = (g * c.cap + c.row(first + j)) * hd;
-                                kops::axpy_f32(o, e / den, &c.v[at..at + hd]);
+                                kops::axpy_f32(o, e, &c.v[at..at + hd]);
                             }
-                        }
-                    });
-                } else {
-                    crate::pool::par_for(n * nh, &|i| {
-                        let (t, hh) = (i / nh, i % nh);
-                        let g = hh / grp;
-                        let p = pos0 + t;
-                        let first = if swa { (p + 1).saturating_sub(h.window) } else { 0 };
-                        let qv = &q[t * qd + hh * hd..t * qd + (hh + 1) * hd];
-                        let rv = &r[(t * nh + hh) * nr..(t * nh + hh + 1) * nr];
-                        // the bias for each distance the layer covers (0 beyond the table)
-                        let span = (p - first + 1).min(extent);
-                        let bias: Vec<f32> =
-                            (0..span).map(|dd| kops::dot_f32(&ly.rel_bias[dd * nr..(dd + 1) * nr], rv)).collect();
-                        let sink = sinks[t * nh + hh];
-                        let mut s = vec![0.0f32; p - first + 1];
-                        let mut mx = sink;
-                        for (j, sj) in s.iter_mut().enumerate() {
-                            let kp = first + j;
-                            let at = (g * c.cap + c.row(kp)) * hd;
-                            let dist = p - kp;
-                            let b = if dist < span { bias[dist] } else { 0.0 };
-                            *sj = kops::dot_f32(qv, &c.k[at..at + hd]) * scale + b;
-                            mx = mx.max(*sj);
-                        }
-                        let mut den = (sink - mx).exp();
-                        // SAFETY: item i owns head hh of token t's row of att
-                        let o = unsafe { ap.slice(t * qd + hh * hd, hd) };
-                        for (j, sj) in s.iter().enumerate() {
-                            let e = (sj - mx).exp();
-                            den += e;
-                            let at = (g * c.cap + c.row(first + j)) * hd;
-                            kops::axpy_f32(o, e, &c.v[at..at + hd]);
-                        }
-                        let inv = 1.0 / den;
-                        for a in o.iter_mut() {
-                            *a *= inv;
-                        }
-                    });
+                            let inv = 1.0 / den;
+                            for a in o.iter_mut() {
+                                *a *= inv;
+                            }
+                        });
+                    }
+                };
+                #[cfg(feature = "gpu")]
+                let gp = super::gpu::submit(&super::gpu::Job {
+                    il,
+                    kv: c,
+                    nkv,
+                    nh,
+                    hd,
+                    window: if swa { h.window } else { 0 },
+                    extent,
+                    table: &ly.rel_bias,
+                    q,
+                    r,
+                    sinks,
+                    pos0,
+                    n,
+                });
+                #[cfg(feature = "gpu")]
+                let m = gp.as_ref().map_or(0, |p| p.m);
+                #[cfg(not(feature = "gpu"))]
+                let m = 0;
+                let tc = std::time::Instant::now();
+                cpu_att(m, n);
+                #[cfg(feature = "gpu")]
+                if let Some(p) = gp {
+                    match super::gpu::collect(p, n, tc.elapsed().as_secs_f64()) {
+                        // SAFETY: the CPU's tasks are done; these are the GPU's tokens' rows of att
+                        Some(rows) => unsafe { ap.slice(0, m * qd) }.copy_from_slice(&rows),
+                        None => cpu_att(0, m),
+                    }
                 }
+                let _ = tc;
             }
             lap.lap(4);
             // 5. the gate, the output product and its convolution, then the residual (or a new stream)
@@ -1019,9 +1180,11 @@ impl Inkling {
             }
             let mut o = vec![0.0f32; n * d];
             {
-                let attq = quant(&att, n, qd);
                 let two = self.w.layer(lw, "attn_output.weight")?;
-                prod(&mut [(Mat::of(&two), &mut o[..])], attq.view(), n);
+                prod_f(&mut [(Mat::of(&two), &mut o[..])], &att, n);
+            }
+            if capture {
+                taken[il].a = o.clone();
             }
             convolve(&mut o, &ly.a_conv, None, &mut self.conv[il].a, n, nc);
             if ip % h.res_block == 0 {
@@ -1051,28 +1214,46 @@ impl Inkling {
                 moe_tokens(&self.w, &ly.moe, &xn, xnq.view(), &mut y, n)?;
             }
             lap.lap(6);
+            if capture {
+                taken[il].f = y.clone();
+            }
             convolve(&mut y, &ly.f_conv, None, &mut self.conv[il].f, n, nc);
             for (a, b) in x.iter_mut().zip(&y) {
                 *a += b;
             }
             lap.lap(7);
         }
-        // the output: the depth mix of the last token's streams, the norm, the head, the soft cap
-        let t = n - 1;
-        let last_blocks: Vec<Vec<f32>> = blocks.iter().map(|b| b[t * d..(t + 1) * d].to_vec()).collect();
-        let xo = mix(&last_blocks, &x[t * d..(t + 1) * d], &self.out_res, d, 1, 1e-6);
-        let mut xf = vec![0.0f32; d];
-        rms_norm(&mut xf, &xo, &self.out_norm, h.eps);
-        let xfq = quant(&xf, 1, d);
+        // the output: the depth mix of the rows wanted (all of them when the output is a feature), the norm, the
+        // head on the last out_rows, the soft cap
+        let fo = feat_layers.iter().position(|&l| l == h.n_layer);
+        let r0 = if fo.is_some() { 0 } else { n - out_rows };
+        let m = n - r0;
+        let sub_blocks: Vec<Vec<f32>> = blocks.iter().map(|b| b[r0 * d..n * d].to_vec()).collect();
+        let xo = mix(&sub_blocks, &x[r0 * d..n * d], &self.out_res, d, m, 1e-6);
+        let mut xf = vec![0.0f32; m * d];
+        for t in 0..m {
+            rms_norm(&mut xf[t * d..(t + 1) * d], &xo[t * d..(t + 1) * d], &self.out_norm, h.eps);
+        }
+        if let Some(f) = fo {
+            for t in 0..n {
+                feats[(t * nf + f) * d..(t * nf + f + 1) * d].copy_from_slice(&xf[t * d..(t + 1) * d]);
+            }
+        }
+        let first = n - out_rows - r0;
+        let xfq = quant(&xf[first * d..], out_rows, d);
         let head = self.w.need("output.weight")?;
-        let mut full = vec![0.0f32; h.n_vocab_pad];
-        prod(&mut [(Mat::of(&head), &mut full[..])], xfq.view(), 1);
-        if logits.len() < h.n_vocab {
+        let mut full = vec![0.0f32; out_rows * h.n_vocab_pad];
+        prod(&mut [(Mat::of(&head), &mut full[..])], xfq.view(), out_rows);
+        if logits.len() < out_rows * h.n_vocab {
             return err("logits buffer too small");
         }
-        for (o, &l) in logits.iter_mut().zip(&full[..h.n_vocab]) {
-            *o = if h.softcap > 0.0 { h.softcap * (l / h.softcap).tanh() } else { l };
+        for r in 0..out_rows {
+            let src = &full[r * h.n_vocab_pad..r * h.n_vocab_pad + h.n_vocab];
+            for (o, &l) in logits[r * h.n_vocab..(r + 1) * h.n_vocab].iter_mut().zip(src) {
+                *o = if h.softcap > 0.0 { h.softcap * (l / h.softcap).tanh() } else { l };
+            }
         }
+        self.blk = capture.then(|| Blk { pos0, n, before, inputs: taken });
         self.pos = pos0 + n;
         self.hi = self.hi.max(self.pos);
         lap.lap(0);
