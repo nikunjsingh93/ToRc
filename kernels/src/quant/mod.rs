@@ -11,6 +11,7 @@ pub mod iq3s_grid;
 pub mod iq3xxs_grid;
 pub mod iq4;
 pub mod mxfp4;
+pub mod nvfp4;
 pub mod q2_0;
 pub mod q3_k;
 pub mod q4_0;

@@ -2,8 +2,44 @@
 
 ## Last Updated
 
-- Date: 2026-11-18
-- Agent: Claude Code (Claude Sonnet 5.5)
+- Date: 2026-11-22
+- Agent: Claude Code (Claude Opus 5.5)
+
+## Inkling 2 Mini (2026-11-22, uncommitted until asked)
+
+New model family `inkling2` (Thinking Machines' Inkling 2 Mini, 128x1.8B MoE, the user's Unsloth download
+`unsloth/Inkling-2-Mini-GGUF` UD-Q4_K_M), CPU only, written from llama.cpp's `src/models/inkling2.cpp` (in
+`%USERPROFILE%\.unsloth\llama.cpp`). Converted to `Documents\Models\Inkling-2-Mini\Inkling-2-Mini-UD-Q4_K_M.torc` (17 GiB,
+`torc check` OK); launcher `Documents\Models\Start ToRc Inkling-2-Mini.bat` (port 8085, ctx 65536, idle unload, name
+`inkling-2-mini-torc`).
+
+- Files: `model/src/models/inkling/{inkling,chat,serve,mod}.rs` (forward pass, chat format + block reader, server half);
+  `kernels/src/quant/nvfp4.rs` + `neon.rs` `nvfp4_matmul` + `dequant.rs` + `format/src/lib.rs` (NVFP4, ggml type 40, 64
+  weights / 36 bytes); `moe.rs` (`MoeLayer::situ`, `gu_scale`, `ff_real`, `mats_trimmed`; the fused one-token path now
+  takes SITU, the per-expert down scale and the f32 router inside its parallel sweep); `act.rs` `situ`; `tok.rs`
+  (pre-tokenizer `inkling2` = gpt-4o, no BOS); `torc-server.rs` and `models/mod.rs` dispatch.
+- Architecture notes (all in inkling.rs's header): 24 file layers, core 6..18 runs 3 times (48 pass layers, each with its
+  own KV cache and conv state); depth mixing of RMS-normalised block streams every 6 layers; no RoPE (relative bias table
+  + per-query sinks + Q/K clipping + V RMS norm + output gate; 5 of 6 layers windowed at 1024, the 6th full with
+  log-scaled q and bias past 8191); 4-tap short convolutions on K, V, attention out and expert out (dynamic taps on the
+  full layers); experts NVFP4 + per-expert f32 scales, sigmoid router with selection bias, x8 weights, SITU activation;
+  head padded to 201024, soft cap 30. Window layers' caches are rings (window + 1024 + 2048 rows); `Inkling::mark` /
+  `rewind` checkpoint the conv states (prompt blocks, every 256 reply tokens) so a follow-up turn reuses the prefix.
+  KV caches are f32.
+- Verified: unit tests (prompt format byte for byte against the GGUF's template, reader, loop map, convolution); NVFP4
+  parity + a test against ggml's dequantize loop; `cargo test --release --workspace --features torc-model/gpu` passes;
+  `cargo fmt --check` clean. Live: "391; Paris"; a 4.3k-token recall prompt answered from its first line; tool call
+  (stream and not) and the follow-up turn with the tool result (184 of 210 prompt tokens reused). Greedy text matches
+  llama.cpp for the first 35 tokens of a coding prompt, then diverges at a near tie (llama.cpp's own logprobs: "Need"
+  -1.085 vs "Let" -1.145); no full logit comparison was done.
+- Speed (this machine, 18 threads, torc-bench): read 75 / 69 / 65 tok/s (alice / 1k / 4k), write 18.5 / 17.3 / 16.0;
+  short-prompt write 20.3. llama-server b12588 direct, same prompts: write 19.2 (short), read 70.5 and write 12.5 at
+  4k. Unsloth Studio gave the user ~10. Generation is bound by memory reads (more threads = faster: 8 threads 12.3,
+  12 threads 16.2, 18 threads 18.9 before the padding trim).
+- Not done / next: the `dspark-Inkling-2-Mini-Q8_0.gguf` drafter (arch `dflash`, a 3-layer block drafter fed by target
+  layers 5, 23, 41, 48, block 8) for speculative decoding is the biggest remaining lever; an SMMLA NVFP4 kernel for
+  prompts (experts are ~65% of prompt time; the NEON kernel is half Q4_0's speed per byte); bf16/f16 KV caches; NPU/GPU
+  tiers, x86 NVFP4 kernel, vision (`<|content_image|>`), saved chats, thinking budgets (`think_budget` is ignored).
 
 ## Current State
 Branch `custom` (based on upstream v0.1.5, commit e93e4c0) builds on Windows ARM64 and runs the fork's four additions,

@@ -71,6 +71,14 @@ pub fn glu(gelu: bool, gate: f32, up: f32) -> f32 {
     (if gelu { gelu_tanh(gate) } else { silu(gate) }) * up
 }
 
+/// Inkling 2's gated unit (llama.cpp's LLM_FFN_SITU): beta tanh(gate / beta) sigmoid(gate), times the up projection
+/// softly clipped to lb tanh(up / lb) (not clipped when lb is 0).
+#[inline]
+pub fn situ(gate: f32, up: f32, beta: f32, lb: f32) -> f32 {
+    let act = beta * (gate / beta).tanh() * sigmoid(gate);
+    act * if lb > 0.0 { lb * (up / lb).tanh() } else { up }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

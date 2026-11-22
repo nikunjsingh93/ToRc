@@ -43,6 +43,7 @@ pub fn block_geometry(ty: u32) -> Option<(usize, usize)> {
         42 => (18, 64),
         20 => (18, 32),
         39 => (17, 32),
+        40 => (36, 64),
         _ => return None,
     })
 }
@@ -212,6 +213,17 @@ pub fn dequantize(ty: u32, w: &[u8], y: &mut [f32]) -> bool {
                 for j in 0..16 {
                     y[j] = d * IQ4NL[(b[2 + j] & 15) as usize] as f32;
                     y[j + 16] = d * IQ4NL[(b[2 + j] >> 4) as usize] as f32;
+                }
+            }
+            40 => {
+                // each run of 16: its halved UE4M3 scale x the level, low nibbles first
+                for s in 0..4 {
+                    let d = crate::UE4M3_HALF[b[s] as usize];
+                    for j in 0..8 {
+                        let q = b[4 + 8 * s + j];
+                        y[16 * s + j] = d * crate::MXFP4_LEVELS[(q & 15) as usize] as f32;
+                        y[16 * s + j + 8] = d * crate::MXFP4_LEVELS[(q >> 4) as usize] as f32;
+                    }
                 }
             }
             39 => {

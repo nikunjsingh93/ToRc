@@ -839,6 +839,7 @@ unsafe fn native_multi(
                 42 => kernels::neon::q2_0_matmul(wr, row_bytes, rows, x.g, nv, y, y_stride),
                 20 => kernels::neon::iq4nl_matmul(wr, row_bytes, rows, x.g, nv, y, y_stride),
                 39 => kernels::neon::mxfp4_matmul(wr, row_bytes, rows, x.g, nv, y, y_stride),
+                40 => kernels::neon::nvfp4_matmul(wr, row_bytes, rows, x.g, nv, y, y_stride),
                 _ => return false,
             }
         }
@@ -857,12 +858,16 @@ unsafe fn native_multi(
             return true;
         }
     }
-    // MXFP4 where there is no vector kernel for it: the portable one
-    if ty == 39 {
+    // MXFP4 and NVFP4 where there is no vector kernel for them: the portable ones
+    if ty == 39 || ty == 40 {
         // SAFETY: y[v * y_stride + r] is writable for v < nv and r < rows (this function's contract), so the slice
         // up to the last of them is
         let ys = unsafe { std::slice::from_raw_parts_mut(y, (nv - 1) * y_stride + rows) };
-        kernels::mxfp4_matmul_scalar(wr, row_bytes, rows, x.g, nv, ys, y_stride);
+        if ty == 39 {
+            kernels::mxfp4_matmul_scalar(wr, row_bytes, rows, x.g, nv, ys, y_stride);
+        } else {
+            kernels::nvfp4_matmul_scalar(wr, row_bytes, rows, x.g, nv, ys, y_stride);
+        }
         return true;
     }
     false
@@ -997,6 +1002,15 @@ pub struct MoeLayer {
     /// TORC_ROUTER_F32=1: the router also kept in f32, and the logits taken from it instead of the fp16 copy (a test of
     /// what the fp16 rounding does to the expert choice; empty otherwise)
     pub router32: Vec<f32>,
+    /// inkling2: SITU instead of SiLU on the gate, beta tanh(gate / beta) sigmoid(gate) x lb tanh(up / lb), with
+    /// (beta, lb) here (set by the model after load)
+    pub situ: Option<(f32, f32)>,
+    /// inkling2: each expert's scale on its gate and up outputs (ffn_gate_up_exps.scale), applied before the
+    /// activation (set by the model after load)
+    pub gu_scale: Option<Vec<f32>>,
+    /// the experts' real width when the file pads it (0: use the file's): gate and up are read only that far, since
+    /// the padded rows are zeros and their activations are zero (set by the model after load)
+    pub ff_real: usize,
 }
 
 /// TORC_ROUTER_F32=1 (see MoeLayer::router32).
@@ -1041,6 +1055,9 @@ impl MoeLayer {
                 norm_w: true,
                 w_scale: 1.0,
                 router32: Vec::new(),
+                situ: None,
+                gu_scale: None,
+                ff_real: 0,
             });
         }
         let r = w.layer(l, "ffn_gate_inp.weight")?;
@@ -1081,6 +1098,9 @@ impl MoeLayer {
             norm_w: true,
             w_scale: 1.0,
             router32,
+            situ: None,
+            gu_scale: None,
+            ff_real: 0,
         })
     }
 }
@@ -1619,6 +1639,9 @@ fn moe_tokens_inner(
     // valid until the next fetch), and the shared expert goes with the last chunk. Each token's outputs are still added
     // in increasing expert id, then the shared one, so the bits are the same as all at once
     if w.cache.is_some() && gpu.is_none() {
+        if ly.situ.is_some() {
+            return err("the expert cache does not run SITU experts (inkling2): the model must fit in memory");
+        }
         return moe_tokens_cached(w, ly, xn, xq, x, n, &routes, &mut prof);
     }
     moe_tokens_jobs(w, ly, xn, xq, x, n, gpu, &routes, 0, ne, true, &mut prof, side)
@@ -1759,6 +1782,19 @@ pub(crate) struct EJob<'a> {
     pub mats: [Mat<'a>; 3],
     pub toks: Vec<usize>,
     pub g0: usize,
+}
+
+/// An expert's three matrices, gate and up cut to the layer's real width (MoeLayer::ff_real) when it is set.
+pub(crate) fn mats_trimmed<'a>(ly: &MoeLayer, pack: &'a [u8], shape: &format::Pack) -> [Mat<'a>; 3] {
+    let mut m = mats_of(pack, shape);
+    if ly.ff_real > 0 && ly.ff_real < m[0].rows {
+        for x in m.iter_mut().take(2) {
+            let rb = x.data.len() / x.rows;
+            x.rows = ly.ff_real;
+            x.data = &x.data[..ly.ff_real * rb];
+        }
+    }
+    m
 }
 
 /// One matrix of an expert's pack.
@@ -2096,7 +2132,7 @@ fn moe_tokens_jobs(
         }
         let (slot, lay) = slots.next().expect("a pack per used expert");
         let len = toks.len();
-        jobs.push(Job { mats: mats_of(slot, lay), toks, p0: np, e });
+        jobs.push(Job { mats: mats_trimmed(ly, slot, lay), toks, p0: np, e });
         np += len;
     }
     if prof.on() && n <= 16 {
@@ -2328,8 +2364,16 @@ fn moe_tokens_jobs(
             let (gt, up) =
                 (&gu[p * 2 * ffmax..p * 2 * ffmax + ff], &gu[p * 2 * ffmax + ffmax..p * 2 * ffmax + ffmax + ff]);
             let mut h = vec![0.0f32; fq];
-            for r in 0..ff {
-                h[r] = crate::act::glu(ly.gelu, gt[r], up[r]);
+            if let Some((beta, lb)) = ly.situ {
+                let e = jobs[pj[p]].e;
+                let s = ly.gu_scale.as_ref().filter(|_| e != usize::MAX).map_or(1.0, |v| v[e]);
+                for r in 0..ff {
+                    h[r] = crate::act::situ(s * gt[r], s * up[r], beta, lb);
+                }
+            } else {
+                for r in 0..ff {
+                    h[r] = crate::act::glu(ly.gelu, gt[r], up[r]);
+                }
             }
             // SAFETY: pair p owns blocks hoff[p]..hoff[p + 1]
             let q = unsafe { hp.slice(hoff[p], fq / QK) };
@@ -2613,9 +2657,8 @@ pub fn moe_token_with(
     s: &mut Scratch,
     mut gpu: Option<&mut dyn GpuMoe>,
 ) -> Result<()> {
-    if ly.gelu || ly.expert_scale.is_some() {
-        // gemma4 runs its tokens as blocks of one (gemma.rs), because this fused path handles neither GELU nor the
-        // expert scales
+    if ly.gelu {
+        // gemma4 runs its tokens as blocks of one, because this fused path does not handle GELU
         return moe_tokens(w, ly, xn, xq, x, 1);
     }
     let g = w.layer_experts(ly.group);
@@ -2647,6 +2690,11 @@ pub fn moe_token_with(
             let r = unsafe { rp.slice(e0, 16.min(ne - e0)) };
             for (j, v) in r.iter_mut().enumerate() {
                 let e = e0 + j;
+                // the f32 router (router32) where the model keeps one: the same dot as logits_f32
+                if !ly.router32.is_empty() {
+                    *v = kops::dot_f32(&ly.router32[e * dm..(e + 1) * dm], xn);
+                    continue;
+                }
                 let row = &ly.router[e * dm..(e + 1) * dm];
                 // qwen4exp: a bf16 router summed in f64 as ggml sums it
                 *v = if ly.hc { crate::hc::dot_dbl_f16(row, xn) } else { dot_router(row, xn) };
@@ -2676,10 +2724,8 @@ pub fn moe_token_with(
     prof.lap(0);
     // the softmax over the logits, then pick (or deepseek2's sigmoid gating, straight from the logits)
     let r = &mut s.router;
+    // the f32 router's logits were taken in the sweep above
     let r32 = !ly.router32.is_empty();
-    if r32 {
-        logits_f32(ly, xn, dm, ne, 1, &mut r[..ne]);
-    }
     let sigmoid_pairs = if ly.sigmoid { Some(pick_sigmoid(&mut r[..ne], k, ly)) } else { None };
     let mx = r[..ne].iter().fold(f32::NEG_INFINITY, |m, &v| if v > m { v } else { m });
     // the exps (each is the same call on any thread, and 256 of them cost less than a pool sweep), then summed in order
@@ -2745,7 +2791,7 @@ pub fn moe_token_with(
         .map(|j| {
             if j < slots.len() {
                 let (slot, lay) = slots[j];
-                mats_of(slot, lay)
+                mats_trimmed(ly, slot, lay)
             } else {
                 let t = shared_t.as_ref().unwrap();
                 [Mat::of(&t[0]), Mat::of(&t[1]), Mat::of(&t[2])]
@@ -2797,8 +2843,16 @@ pub fn moe_token_with(
         // SAFETY: called once per job, after every gate/up chunk of job j has been written (see below)
         let g = unsafe { gp.slice(j * 2 * ffmax, 2 * ffmax) };
         let mut h = vec![0.0f32; fq];
-        for r in 0..ff {
-            h[r] = crate::act::glu(ly.gelu, g[r], g[ffmax + r]);
+        if let Some((beta, lb)) = ly.situ {
+            // inkling2: the expert's gate/up scale first (the shared expert has none)
+            let s = ly.gu_scale.as_ref().filter(|_| j < ids.len()).map_or(1.0, |v| v[ids[j] as usize]);
+            for r in 0..ff {
+                h[r] = crate::act::situ(s * g[r], s * g[ffmax + r], beta, lb);
+            }
+        } else {
+            for r in 0..ff {
+                h[r] = crate::act::glu(ly.gelu, g[r], g[ffmax + r]);
+            }
         }
         // SAFETY: job j owns its ffmax / QK blocks
         let q = unsafe { hp.slice(j * ffmax / QK, fq / QK) };
@@ -2973,7 +3027,9 @@ pub fn moe_token_with(
     let outs: Vec<&[f32]> = dflat.chunks_exact(dm).collect();
     let mut so = crate::scratch::buf::<f32>("moe.shared", dm);
     let mut ci = 0;
-    for (j, &(_, wt)) in pairs.iter().enumerate() {
+    for (j, &(e, wt)) in pairs.iter().enumerate() {
+        // an expert's own output scale (ffn_down_exps.scale) goes through its weight, as moe_tokens applies it
+        let wt = ly.expert_scale.as_ref().map_or(wt, |es| wt * es[e]);
         if hot[j] {
             gpu.as_mut().unwrap().take(j, &mut so);
             kops::axpy_f32(x, wt, &so);

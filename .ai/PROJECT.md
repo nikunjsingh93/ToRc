@@ -17,6 +17,7 @@ This fork (https://github.com/nikunjsingh93/ToRc) exists to run ToRc as a local 
 - the model unloaded after an idle time and loaded again on the next request (`TORC_IDLE_UNLOAD`);
 - a configurable reply limit for requests that send no `max_tokens` (`TORC_MAX_TOKENS`).
 - images in chat requests for Qwen3.6-35B-A3B (`TORC_MMPROJ`; see VISION.md).
+- Inkling 2 Mini (`inkling2`, models/inkling) and the NVFP4 quant type; see HANDOFF.md.
 
 ## Technology Stack
 
@@ -131,6 +132,9 @@ Run from the repository root (PowerShell; `$env:USERPROFILE\.cargo\bin` must be 
   are not saved to disk, the registry keeps the last 32 images (see HANDOFF.md, Known Issues).
 - Two copies of the 35B (about 22-26 GB each with the NPU) do not fit in 48 GB with Windows; run one ToRc server at a
   time and close the desktop app's model before starting a launcher.
+- Inkling 2: the shared MoE code got `situ`, `gu_scale` and `ff_real` on MoeLayer (all off for other models). Its
+  tests that touch the pool must hold `pool::one_caller()`, or the parallel test run crashes (STATUS_STACK_BUFFER_OVERRUN).
+  The experts' padded rows (1152 -> 1280) are skipped when reading gate/up (`mats_trimmed`), worth ~7% of generation.
 - PowerShell 5.1 pipes add a BOM when piping text to native commands such as `ssh`; write scripts to files instead.
 
 ## Conventions
@@ -155,6 +159,9 @@ Run from the repository root (PowerShell; `$env:USERPROFILE\.cargo\bin` must be 
   3 minutes to load, and an agent app's first prompt took several minutes more). The fork's IQ3_XXS, IQ2_S and Q2_0
   kernels and the opt-in one-machine MTP (`TORC_MTP` + `TORC_MTP_FILE`) stay in the code. To bring it back: download the
   GGUF and its MTP GGUF, convert both with `torc convert-gguf`, and use the settings and numbers in HANDOFF.md.
+- Inkling 2 Mini (`Start ToRc Inkling-2-Mini.bat`, port 8085): arch `inkling2`, its own forward pass in
+  `model/src/models/inkling/` (CPU only), NVFP4 experts (this fork's Arm64 kernel). About 20 tokens/s writing, 65-75
+  reading; see HANDOFF.md. Source GGUF stays in the Hugging Face cache (`unsloth/Inkling-2-Mini-GGUF`).
 - Ornith 1.5 35B (`Start ToRc Ornith-1.5-35B.bat`, port 8084): qwen35moe like the Qwen3.6 35B, Q4_K_M converted to `Documents\Models\Ornith-1.5-35B\Ornith-1.5-35B-Q4_K_M.torc` (20 GiB, both checks pass), with its BF16 mmproj for images. Tested live: 391 correct, an invoice image read fully with the right colours; MTP drafts on by default; about 68 tokens/s writing text, 60 with an image, no long-prompt timing taken.
 - Models are converted `.torc` files, each in its own folder under `%USERPROFILE%\Documents\Models\<model name>\` together
   with its mmproj GGUF (moved there from the upstream app's `models` folder on 2026-11-19; the vision projector stays a GGUF,

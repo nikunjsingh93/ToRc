@@ -2855,6 +2855,85 @@ unsafe fn mxfp4_dotv<const NV: usize>(w: *const u8, x: *const Groups32, nb: usiz
     }
 }
 
+/// Rows of NVFP4 against nv vectors: each block's nibbles are looked up once (in MXFP4's levels) for up to 4 vectors,
+/// each run of 16 gives one integer dot, and the four runs of a block are scaled together by their halved UE4M3 scales
+/// times the activations' group scales. Every vector of a row follows the same steps, so the bits do not depend on how
+/// many vectors are in the call.
+///
+/// # Safety
+/// FEAT_DotProd; y[v * y_stride + r] must be writable for v < nv and r < rows. (The sizes are asserted.)
+#[target_feature(enable = "dotprod")]
+pub unsafe fn nvfp4_matmul(
+    w: &[u8],
+    row_bytes: usize,
+    rows: usize,
+    x: &[Groups32],
+    nv: usize,
+    y: *mut f32,
+    y_stride: usize,
+) {
+    let nb = x.len() / nv.max(1);
+    assert!(nv >= 1 && x.len() == nv * nb && row_bytes >= nb * 4 * crate::NVFP4_BLOCK && w.len() >= rows * row_bytes);
+    unsafe {
+        for r in 0..rows {
+            let wr = w.as_ptr().add(r * row_bytes);
+            let mut v0 = 0;
+            while v0 < nv {
+                let (xs, yr) = (x.as_ptr().add(v0 * nb), y.add(v0 * y_stride + r));
+                match nv - v0 {
+                    1 => nvfp4_dotv::<1>(wr, xs, nb, yr, y_stride),
+                    2 => nvfp4_dotv::<2>(wr, xs, nb, yr, y_stride),
+                    3 => nvfp4_dotv::<3>(wr, xs, nb, yr, y_stride),
+                    _ => nvfp4_dotv::<4>(wr, xs, nb, yr, y_stride),
+                }
+                v0 += 4;
+            }
+        }
+    }
+}
+
+/// nvfp4_matmul's pass: one row (w) against NV vectors (x, nb groups of 256 each) into y[v * y_stride].
+#[inline]
+#[target_feature(enable = "dotprod")]
+unsafe fn nvfp4_dotv<const NV: usize>(w: *const u8, x: *const Groups32, nb: usize, y: *mut f32, y_stride: usize) {
+    const B: usize = crate::NVFP4_BLOCK;
+    unsafe {
+        let m15 = vdupq_n_u8(15);
+        let lv = vld1q_s8(crate::MXFP4_LEVELS.as_ptr());
+        let mut acc = [vdupq_n_f32(0.0); NV];
+        for b in 0..nb {
+            for k in 0..4 {
+                let wb = w.add((b * 4 + k) * B);
+                let sc: [f32; 4] = core::array::from_fn(|s| crate::UE4M3_HALF[*wb.add(s) as usize]);
+                let dw = vld1q_f32(sc.as_ptr());
+                // the levels of the four runs in weight order: a run's 8 bytes give its weights 0-7 (low nibbles) and
+                // 8-15 (high ones), so each run is the low halves of the two lookups zipped as 64-bit lanes
+                let mut q = [vdupq_n_s8(0); 4];
+                for hf in 0..2 {
+                    let b16 = vld1q_u8(wb.add(4 + 16 * hf));
+                    let lo = vreinterpretq_u64_s8(vqtbl1q_s8(lv, vandq_u8(b16, m15)));
+                    let hi = vreinterpretq_u64_s8(vqtbl1q_s8(lv, vshrq_n_u8::<4>(b16)));
+                    q[2 * hf] = vreinterpretq_s8_u64(vzip1q_u64(lo, hi));
+                    q[2 * hf + 1] = vreinterpretq_s8_u64(vzip2q_u64(lo, hi));
+                }
+                for v in 0..NV {
+                    let xb = &*x.add(v * nb + b);
+                    let p = xb.qs.as_ptr().add(64 * k);
+                    let s: [int32x4_t; 4] =
+                        core::array::from_fn(|s| sdot(vdupq_n_s32(0), q[s], vld1q_s8(p.add(16 * s))));
+                    let sum = vpaddq_s32(vpaddq_s32(s[0], s[1]), vpaddq_s32(s[2], s[3]));
+                    let (d0, d1) = (xb.d[2 * k], xb.d[2 * k + 1]);
+                    let dx = vld1q_f32([d0, d0, d1, d1].as_ptr());
+                    acc[v] = vfmaq_f32(acc[v], vmulq_f32(dw, dx), vcvtq_f32_s32(sum));
+                }
+            }
+        }
+        for v in 0..NV {
+            *y.add(v * y_stride) = vaddvq_f32(acc[v]);
+        }
+    }
+}
+
 /// q6k_dot_rows' pass: R rows (at w, w + row_bytes, ..) into y[0..R].
 #[inline]
 #[target_feature(enable = "dotprod")]

@@ -4,6 +4,7 @@
 //!
 //! qwen: Qwen3.6 (qwen35moe, qwen35), Qwen3-Next (qwen3next), Qwen3 MoE (qwen3moe) and Qwen3.8 Flash Next (qwen4exp),
 //! with their MTP blocks, and the engine the next four run on. gemma: Gemma 4 and its drafter. gptoss: gpt-oss.
+//! inkling: Inkling 2 (looped layers, relative-position attention, short convolutions; its own forward pass).
 //! ernie, glm, moonlight, lfm2: ERNIE 4.5, GLM-4.7-Flash, Moonlight and LFM2, whose networks the qwen engine covers,
 //! so each folder holds only the model's chat format (chat.rs); a new chat format is a new folder here and one line
 //! in qwen/serve.rs.
@@ -12,8 +13,9 @@
 pub const QWEN_ENGINE: [&str; 8] =
     ["qwen35moe", "qwen3next", "qwen35", "qwen4exp", "qwen3moe", "ernie4_5-moe", "deepseek2", "lfm2moe"];
 
-/// Every architecture torc-server runs: the qwen engine's, Gemma 4 and gpt-oss (`torc-server --archs` prints them)
-pub const ARCHS: [&str; 10] = [
+/// Every architecture torc-server runs: the qwen engine's, Gemma 4, gpt-oss and Inkling 2 (`torc-server --archs`
+/// prints them)
+pub const ARCHS: [&str; 11] = [
     "qwen35moe",
     "qwen3next",
     "qwen35",
@@ -24,12 +26,14 @@ pub const ARCHS: [&str; 10] = [
     "lfm2moe",
     "gemma4",
     "gpt-oss",
+    "inkling2",
 ];
 
 pub mod ernie;
 pub mod gemma;
 pub mod glm;
 pub mod gptoss;
+pub mod inkling;
 pub mod lfm2;
 pub mod moonlight;
 pub mod qwen;

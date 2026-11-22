@@ -74,6 +74,8 @@ const TYPES: &[(u32, usize, usize, &[usize])] = &[
     #[cfg(target_arch = "aarch64")]
     (42, 18, 64, &[0]), // Q2_0 (NEON only so far)
     (39, 17, 32, &[]),       // MXFP4 (its scale is one E8M0 byte, set in weights)
+    #[cfg(target_arch = "aarch64")]
+    (40, 36, 64, &[]), // NVFP4 (four UE4M3 scale bytes, set in weights; NEON only so far)
 ];
 
 fn geometry(ty: u32) -> (usize, usize, &'static [usize]) {
@@ -98,6 +100,12 @@ fn weights(rng: &mut Rng, ty: u32, rows: usize, nb: usize) -> (Vec<u8>, usize) {
         if ty == 39 {
             // an E8M0 scale over the same range, 2^-11 .. 2^8
             blk[0] = (117 + rng.next() % 20) as u8;
+        }
+        if ty == 40 {
+            // four UE4M3 scales over about the same range (exponent fields 1 .. 15, any mantissa)
+            for s in blk.iter_mut().take(4) {
+                *s = ((1 + rng.next() % 15) << 3 | rng.next() % 8) as u8;
+            }
         }
     }
     (w, rb)
@@ -162,6 +170,7 @@ fn matmul(ty: u32, w: &[u8], rb: usize, rows: usize, xq: Q8s, nv: usize) -> Vec<
             14 => neon::q6k_matmul(w, rb, rows, xq.k, nv, p, rows),
             20 => neon::iq4nl_matmul(w, rb, rows, xq.g, nv, p, rows),
             39 => neon::mxfp4_matmul(w, rb, rows, xq.g, nv, p, rows),
+            40 => neon::nvfp4_matmul(w, rb, rows, xq.g, nv, p, rows),
             21 => neon::iq3s_matmul(w, rb, rows, xq.k, nv, p, rows),
             18 => neon::iq3xxs_matmul(w, rb, rows, xq.k, nv, p, rows),
             22 => neon::iq2s_matmul(w, rb, rows, xq.k, nv, p, rows),
@@ -1316,6 +1325,74 @@ fn iq3xxs_dequant_matches_ggml_loop() {
         assert_eq!(got.len(), want.len());
         for (i, (g, w)) in got.iter().zip(&want).enumerate() {
             assert_eq!(g.to_bits(), w.to_bits(), "row {r} weight {i}: {g} vs {w}");
+        }
+    }
+}
+
+/// NVFP4's reference dequantiser against ggml's dequantize_row_nvfp4 as written there (each run of 16: the low nibble
+/// of byte j is weight j, the high one weight j + 8, times ggml_ue4m3_to_fp32 of the run's scale).
+#[test]
+fn nvfp4_dequant_matches_ggml_loop() {
+    let mut rng = Rng(0x2468_ace0_1357_9bdf);
+    let (rb, nb) = (3 * 4 * 36, 3);
+    let w: Vec<u8> = (0..5 * rb).map(|_| rng.next() as u8).collect();
+    let ue4m3 = |x: u8| -> f32 {
+        if x == 0 || x == 0x7f {
+            return 0.0;
+        }
+        let (e, m) = (((x >> 3) & 15) as i32, (x & 7) as i32);
+        let raw = if e == 0 { m as f32 * 2f32.powi(-9) } else { (1.0 + m as f32 / 8.0) * 2f32.powi(e - 7) };
+        raw * 0.5
+    };
+    for r in 0..5 {
+        let row = &w[r * rb..(r + 1) * rb];
+        let mut got = vec![0f32; nb * QK];
+        assert!(kernels::dequant::dequantize(40, row, &mut got));
+        let mut want = vec![0f32; nb * QK];
+        for (i, blk) in row.chunks_exact(36).enumerate() {
+            for s in 0..4 {
+                let d = ue4m3(blk[s]);
+                for j in 0..8 {
+                    let q = blk[4 + 8 * s + j];
+                    want[64 * i + 16 * s + j] = kernels::MXFP4_LEVELS[(q & 15) as usize] as f32 * d;
+                    want[64 * i + 16 * s + j + 8] = kernels::MXFP4_LEVELS[(q >> 4) as usize] as f32 * d;
+                }
+            }
+        }
+        assert_eq!(
+            got.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            want.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
+    }
+}
+
+/// One thread's NVFP4 and Q4_0 row kernels at 1 and 4 vectors over a 2304-wide matrix, in GB/s of weights read
+/// (cargo test --release -p torc-kernels --test parity bench_nvfp4 -- --ignored --nocapture).
+#[test]
+#[ignore]
+#[cfg(target_arch = "aarch64")]
+fn bench_nvfp4() {
+    let mut rng = Rng(0x5555_aaaa_1234_5678);
+    let (rows, nb) = (2560usize, 9usize);
+    for &(ty, name) in &[(40u32, "NVFP4"), (2, "Q4_0")] {
+        let (w, rb) = weights(&mut rng, ty, rows, nb);
+        for nv in [1usize, 4] {
+            let xq = quantized(&mut rng, nv, nb);
+            let mut y = vec![0f32; nv * rows];
+            let t0 = std::time::Instant::now();
+            let reps = 200;
+            for _ in 0..reps {
+                // SAFETY: as in matmul
+                unsafe {
+                    if ty == 40 {
+                        kernels::neon::nvfp4_matmul(&w, rb, rows, xq.view().g, nv, y.as_mut_ptr(), rows)
+                    } else {
+                        kernels::neon::q4_0_matmul(&w, rb, rows, xq.view().g, nv, y.as_mut_ptr(), rows)
+                    }
+                }
+            }
+            let s = t0.elapsed().as_secs_f64();
+            println!("{name} nv {nv}: {:.1} GB/s", (w.len() * reps) as f64 / s / 1e9);
         }
     }
 }
