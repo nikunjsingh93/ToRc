@@ -2,6 +2,21 @@
 
 ## Last Updated
 
+- 2026-11-27 (Codex): added opt-in `TORC_CACHE_TAIL` for one-machine Qwen serving. Ornith's launcher uses
+  the shared release server and saves a checkpoint 512 tokens before the prompt ends. Two JoltDesk traces
+  diverged 149 and 152 tokens before the previous checkpoint and fell back to 2415 tokens. With the fix,
+  an edited test prompt reused 1120 of 1636 tokens (`source=tail`) and correctly changed its answer from RED
+  to BLUE. GPU-feature model and server tests passed (84 passed, 7 ignored). The background server was stopped
+  at the user's request and port 8084 was verified closed. The existing launcher starts the fixed server.
+  Next: check `target/ornith-cache-trace.log` on the original JoltDesk chat to confirm its reuse.
+
+- 2026-11-27 (Codex): added opt-in `TORC_CACHE_TRACE` to Qwen serving. It reports each candidate's length and
+  exact matching prefix length, and the selected cache source, without prompt text or token IDs. JoltDesk usage
+  showed 2415 cached tokens across growing Ornith tool turns. Tests passed (84 passed, 7 ignored). The active
+  process held the shared executable open, so the next Ornith launch uses a copied diagnostic build and appends
+  stderr to `target/ornith-cache-trace.log`. The active process was left running. Next: inspect two consecutive
+  JoltDesk turns after relaunch to locate the divergence, then restore the shared launcher after diagnosis.
+
 - 2026-11-27 (Codex): the Qwen server keeps image rows for the whole reply so the reasoning-cap continuation
   can expand the original prompt again. Rebuilt the GPU-feature release server and started Ornith on port 8084
   through its existing launcher. A streamed red-image request hit the two-token reasoning cap, answered red, and

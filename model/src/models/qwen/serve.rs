@@ -57,6 +57,8 @@ struct Engine {
     /// slot 1). A new chat with the same system prompt starts there while the cache still holds it: `seen` starts with
     /// it, and its positions are only rewritten by a prompt read from zero, which takes a new mark
     sysmark: Option<(Vec<u32>, crate::Mark)>,
+    /// An earlier checkpoint in the current prompt, for edits near its end on one machine.
+    tailmark: Option<(Vec<u32>, crate::Mark)>,
     /// how many of the last prompt's tokens were not read again (usage: prompt_tokens_details.cached_tokens)
     kept: usize,
     /// the tokens of the states saved on disk (markfile::index): system prompts, and chats that were left for another
@@ -438,6 +440,7 @@ impl Engine {
             self.seen.clear();
             self.mark = None;
             self.sysmark = None;
+            self.tailmark = None;
         }
         r
     }
@@ -581,6 +584,12 @@ impl Engine {
         // saves more than a second of reading (a chat coming back)
         let best_disk =
             self.saved.iter().filter(|t| t.len() < bt.len() && bt[..t.len()] == t[..]).map(|t| t.len()).max();
+        let tail_ok = self.tailmark.as_ref().is_some_and(|(tokens, _)| {
+            tokens.len() < ids.len()
+                && bt.starts_with(tokens)
+                && self.seen.starts_with(tokens)
+                && best_disk.is_none_or(|n| n <= tokens.len())
+        });
         let sys_ok = self.sysmark.as_ref().is_some_and(|(smt, _)| {
             bt.len() > smt.len()
                 && bt[..smt.len()] == smt[..]
@@ -588,7 +597,16 @@ impl Engine {
                 && self.seen[..smt.len()] == smt[..]
                 && best_disk.is_none_or(|d| d <= smt.len() + 512)
         });
-        if !seen_ok && !mark_ok {
+        let cache_trace = (extra.is_empty() && crate::switches::on("TORC_CACHE_TRACE")).then(|| {
+            let matched = |old: &[u32]| old.iter().zip(&ids).take_while(|(a, b)| a == b).count();
+            let snapshot = |old: &[u32]| (old.len(), matched(old));
+            (
+                snapshot(&self.seen),
+                self.mark.as_ref().map(|(old, _)| snapshot(old)),
+                self.sysmark.as_ref().map(|(old, _)| snapshot(old)),
+            )
+        });
+        if !seen_ok && !mark_ok && !tail_ok {
             // a conversation is being left; one-shot requests are not saved on the way out
             if self.turns >= 2 {
                 self.save_leaving();
@@ -605,6 +623,12 @@ impl Engine {
             self.m.try_load_mark(ms, 0)?;
             self.seen = mt.clone();
             mt.len()
+        } else if tail_ok {
+            let (tokens, state) = self.tailmark.as_ref().unwrap();
+            self.m.try_load_mark(state, 0)?;
+            self.seen = tokens.clone();
+            self.mark = None;
+            tokens.len()
         } else if sys_ok {
             // another chat with the same system prompt: the last prompt's mark is past what gets rewritten now
             let (smt, ms) = self.sysmark.as_ref().unwrap();
@@ -635,6 +659,29 @@ impl Engine {
                 }
             }
         };
+        if self.tailmark.as_ref().is_some_and(|(tokens, _)| tokens.len() > start || !ids.starts_with(tokens)) {
+            self.tailmark = None;
+        }
+        if let Some((seen, mark, system)) = cache_trace {
+            let source = if seen_ok {
+                "live"
+            } else if mark_ok {
+                "prompt"
+            } else if tail_ok {
+                "tail"
+            } else if sys_ok {
+                "system"
+            } else if start > 0 {
+                "disk"
+            } else {
+                "cold"
+            };
+            eprintln!(
+                "torc-server: cache trace: total={} kept={start} source={source} \
+                 (length, matching prefix) live={seen:?} prompt={mark:?} system={system:?}",
+                ids.len()
+            );
+        }
         let last = ids.len() - 1;
         // drafts run on one machine, or on two once the worker's layers are pulled back after the prompt (its prompt
         // rows come back with their hidden rows for the MTP block, see forward.rs)
@@ -659,8 +706,16 @@ impl Engine {
         let cut = bt.len().clamp(start, last);
         // also stop at the system prompt's end when its mark is taken there (it is inside the base: 0 < s < cut)
         let sys = sys_at.filter(|&s| s > start && s < cut).unwrap_or(start);
-        let segs: &[(usize, usize)] =
-            if sys > start { &[(start, sys), (sys, cut), (cut, last)] } else { &[(start, cut), (cut, last)] };
+        let tail = crate::switches::num::<usize>("TORC_CACHE_TAIL")
+            .filter(|&n| n > 0 && !self.m.piped() && extra.is_empty())
+            .and_then(|n| cut.checked_sub(n))
+            .filter(|&p| p > sys && st.as_ref().is_none_or(|s| p > s.len()));
+        let mut segs = vec![];
+        let mut a = start;
+        for b in [Some(sys).filter(|&p| p > start), tail, Some(cut), Some(last)].into_iter().flatten() {
+            segs.push((a, b));
+            a = b;
+        }
         // a long stretch read through a pipeline worker goes in chunks of TORC_CHECKPOINT tokens (default 4096), with
         // the sequence's state saved before each one (on both machines, mark slot 2). If the link breaks mid-prompt,
         // the server reconnects with the worker keeping its state (reconnect_resume), goes back to the start of the
@@ -673,7 +728,7 @@ impl Engine {
         let ck_min = crate::switches::num::<usize>("TORC_CHECKPOINT_MIN").unwrap_or(512);
         // the last checkpoint both machines took: (position, state)
         let mut good: Option<(usize, crate::Mark)> = None;
-        for &(a, b) in segs {
+        for (a, b) in segs {
             let ck = if ckn > 0 && self.m.piped() && b - a > ckn { ckn } else { b - a };
             let (mut p, mut tries) = (a, 0);
             while p < b || a == b {
@@ -769,6 +824,9 @@ impl Engine {
                         Err(e) => eprintln!("torc-server: saving the system prompt's state: {e}"),
                     }
                 }
+            }
+            if tail == Some(b) {
+                self.tailmark = Some((ids[..b].to_vec(), self.m.try_save_mark(0)?));
             }
             if b == cut && cut == bt.len() {
                 if self.pull
@@ -1262,6 +1320,7 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
         replies: 0,
         mark: None,
         sysmark: None,
+        tailmark: None,
         kept: 0,
         saved: Vec::new(),
         turns: 0,
