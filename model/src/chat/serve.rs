@@ -129,6 +129,9 @@ pub enum CallPiece<'a> {
     Args { index: usize, text: &'a str },
 }
 
+/// Reports total, cached and completed prompt tokens and elapsed milliseconds. False means the stream closed.
+pub type PromptProgress<'a> = dyn FnMut(usize, usize, usize, u64) -> bool + 'a;
+
 pub trait Serve {
     /// The model's name, as /v1/models lists it.
     fn name(&self) -> &str;
@@ -153,6 +156,7 @@ pub trait Serve {
         c: &Chat,
         emit: &mut dyn FnMut(bool, &str) -> bool,
         call: &mut dyn FnMut(CallPiece) -> bool,
+        _progress: Option<&mut PromptProgress<'_>>,
     ) -> format::Result<Reply> {
         let _ = call;
         self.reply(c, emit)

@@ -422,9 +422,10 @@ impl Engine {
         emit: &mut dyn FnMut(bool, &str) -> bool,
         tools: &[Value],
         on_call: &mut dyn FnMut(CallPiece) -> bool,
+        progress: Option<&mut crate::serve::PromptProgress<'_>>,
     ) -> format::Result<(usize, usize, usize, &'static str, Vec<String>)> {
         self.touched = false;
-        let r = self.run_seq(base, opener, max, think, cap, extra, sp, emit, tools, on_call);
+        let r = self.run_seq(base, opener, max, think, cap, extra, sp, emit, tools, on_call, progress);
         if let Err(e) = &r
             && self.touched
         {
@@ -540,6 +541,7 @@ impl Engine {
         emit: &mut dyn FnMut(bool, &str) -> bool,
         tools: &[Value],
         on_call: &mut dyn FnMut(CallPiece) -> bool,
+        mut progress: Option<&mut crate::serve::PromptProgress<'_>>,
     ) -> format::Result<(usize, usize, usize, &'static str, Vec<String>)> {
         // a SentencePiece model's BOS first (llama.cpp adds it the same way)
         let mut bt: Vec<u32> = self.tok.bos().into_iter().chain(self.tok.encode(base, true)?).collect();
@@ -647,6 +649,8 @@ impl Engine {
         let total = ids.len() - start;
         self.metric(json!({"event": "prompt", "reply": rn, "input_tokens": total, "kept": start}));
         let t0 = std::time::Instant::now();
+        let mut reported = start;
+        let mut connected = progress.as_mut().is_none_or(|report| report(ids.len(), start, start, 0));
         let (prof_a, attn_a) = (self.m.prof, attn_ns());
         let mut tb = t0;
         // the base, then the opener (once the state is pulled back and the mark taken); the last token is run as the
@@ -704,6 +708,13 @@ impl Engine {
                 } else {
                     self.m.prefill_blocks_at(&ids[p..q], p as u32, bs, false, &mut |bi, _| {
                         let p1 = (p + (bi + 1) * bs).min(q);
+                        if connected
+                            && p1 > reported
+                            && let Some(report) = &mut progress
+                        {
+                            reported = p1;
+                            connected = report(ids.len(), start, p1, t0.elapsed().as_millis() as u64);
+                        }
                         let (done, el) = (p1 - start, t0.elapsed().as_secs_f64());
                         let (now, avg) = ((p1 - (p + bi * bs)) as f64 / tb.elapsed().as_secs_f64(), done as f64 / el);
                         tb = std::time::Instant::now();
@@ -716,6 +727,9 @@ impl Engine {
                     })
                 };
                 self.m.stream_pull = false;
+                if !connected {
+                    return Err(format::Error("client disconnected during prompt processing".into()));
+                }
                 match r {
                     // a chunk was read, so the tries count from zero again (a long prompt may meet several drops)
                     Ok(()) => {
@@ -777,6 +791,11 @@ impl Engine {
         // prompt's rows itself)
         let mut mtp_tail = if drafting && !(pipespec && max > 0) { self.mtp_fill(&ids, start)? } else { None };
         let prompt_s = t0.elapsed().as_secs_f64();
+        if let Some(report) = &mut progress
+            && !report(ids.len(), start, ids.len(), t0.elapsed().as_millis() as u64)
+        {
+            return Err(format::Error("client disconnected during prompt processing".into()));
+        }
         self.metric(json!({"event": "first_token", "reply": rn, "prompt_seconds": prompt_s}));
         // TORC_PROF=1: this machine's share of the prompt, then of the reply, per row or token (the main machine's side
         // of what the worker prints)
@@ -1037,7 +1056,7 @@ impl Serve for Engine {
     }
 
     fn reply(&mut self, c: &api::Chat, emit: &mut dyn FnMut(bool, &str) -> bool) -> format::Result<Reply> {
-        self.reply_calls(c, emit, &mut |_| true)
+        self.reply_calls(c, emit, &mut |_| true, None)
     }
 
     fn reply_calls(
@@ -1045,6 +1064,7 @@ impl Serve for Engine {
         c: &api::Chat,
         emit: &mut dyn FnMut(bool, &str) -> bool,
         on_call: &mut dyn FnMut(CallPiece) -> bool,
+        progress: Option<&mut crate::serve::PromptProgress<'_>>,
     ) -> format::Result<Reply> {
         let seed = c.seed.unwrap_or_else(|| {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64)
@@ -1077,7 +1097,7 @@ impl Serve for Engine {
         // the reasoning's budget (the request's effort level or its own number of tokens), for the Qwen format only
         let cap = if think && chat() == Chat::Qwen && self.reason_end.is_some() { c.think_budget } else { None };
         let (prompt, mut output, reasoning, mut finish, mut calls) =
-            self.run(&text, opener, c.max, think, cap, &[], &mut sp, emit, &c.tools, on_call)?;
+            self.run(&text, opener, c.max, think, cap, &[], &mut sp, emit, &c.tools, on_call, progress)?;
         if finish == "think_cap" {
             // the reasoning reached its budget: the block is closed for the model, and the reply goes on as a request
             // that extends what was read (the reasoning's own tokens, then the closing), so nothing is read again.
@@ -1090,7 +1110,7 @@ impl Serve for Engine {
             eprintln!("torc-server: the reasoning took its budget of {} tokens; closed", cap.unwrap_or(0));
             let left = c.max.saturating_sub(output);
             let (_, o2, _, f2, c2) =
-                self.run(&text, opener, left, false, None, &extra, &mut sp, emit, &c.tools, on_call)?;
+                self.run(&text, opener, left, false, None, &extra, &mut sp, emit, &c.tools, on_call, None)?;
             let (_, _, _, n2, secs2) = self.timed;
             (self.kept, self.replies, self.turns, self.timed) =
                 (kept, replies, turns, (total, prompt_s, ttft_s, n1 + n2, secs1 + secs2));

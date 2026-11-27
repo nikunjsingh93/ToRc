@@ -18,7 +18,7 @@
 
 use super::chat::{Blocks, Marks, prompt};
 use crate::api::Chat;
-use crate::serve::{Call, Reply, Serve};
+use crate::serve::{Call, CallPiece, PromptProgress, Reply, Serve};
 use serde_json::Value;
 
 /// A checkpoint of the convolution states every this many reply tokens, so the next turn can go back into the reply.
@@ -108,6 +108,16 @@ impl Serve for Engine {
     }
 
     fn reply(&mut self, c: &Chat, emit: &mut dyn FnMut(bool, &str) -> bool) -> format::Result<Reply> {
+        self.reply_calls(c, emit, &mut |_| true, None)
+    }
+
+    fn reply_calls(
+        &mut self,
+        c: &Chat,
+        emit: &mut dyn FnMut(bool, &str) -> bool,
+        _call: &mut dyn FnMut(CallPiece) -> bool,
+        mut progress: Option<&mut PromptProgress<'_>>,
+    ) -> format::Result<Reply> {
         let ids = self.tok.encode(&prompt(c, &self.tok), true).unwrap_or_default();
         if ids.is_empty() {
             return Err(format::Error("the prompt could not be tokenized".into()));
@@ -138,6 +148,11 @@ impl Serve for Engine {
         let targets: Vec<usize> = self.draft.as_ref().map(|d| d.0.targets().to_vec()).unwrap_or_default();
         let mut feats = Vec::new();
         let mut p0 = keep;
+        if let Some(report) = &mut progress
+            && !report(ids.len(), keep, keep, 0)
+        {
+            return Err(format::Error("client disconnected during prompt processing".into()));
+        }
         while p0 < ids.len() {
             let p1 = (p0 + self.block).min(ids.len());
             self.m.forward_rows(&ids[p0..p1], 1, &targets, &mut feats, &mut last)?;
@@ -147,6 +162,11 @@ impl Serve for Engine {
             self.seen.extend_from_slice(&ids[p0..p1]);
             self.m.mark();
             p0 = p1;
+            if let Some(report) = &mut progress
+                && !report(ids.len(), keep, p0, tp.elapsed().as_millis() as u64)
+            {
+                return Err(format::Error("client disconnected during prompt processing".into()));
+            }
         }
         let read = ids.len() - keep;
         let prompt_s = tp.elapsed().as_secs_f64();

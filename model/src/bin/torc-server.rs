@@ -412,6 +412,12 @@ fn complete(e: &mut dyn Serve, s: &mut TcpStream, a: Api, c: api::Chat) {
                 // each call goes out as the model writes it, as llama-server streams them: its id, type and name
                 // first, then its arguments' JSON text in pieces; what each call has sent so far is kept here
                 let sent = std::cell::RefCell::new(Vec::<String>::new());
+                let mut progress = |total, cache, processed, time_ms| {
+                    let event = json!({"id": id, "object": "chat.completion.chunk", "model": name, "choices": [],
+                        "prompt_progress": {"total": total, "cache": cache, "processed": processed,
+                            "time_ms": time_ms}});
+                    send(&format!("data: {event}\n\n"))
+                };
                 let r = e.reply_calls(
                     &c,
                     &mut |rs, t| {
@@ -436,6 +442,7 @@ fn complete(e: &mut dyn Serve, s: &mut TcpStream, a: Api, c: api::Chat) {
                         };
                         send(&format!("data: {}\n\n", chunk(json!({"tool_calls": d}), Value::Null)))
                     },
+                    model::switches::on("TORC_PROMPT_PROGRESS").then_some(&mut progress),
                 );
                 match r {
                     Ok(Reply { prompt: np, output: nr, reasoning: nt, finish: fin, calls }) => {

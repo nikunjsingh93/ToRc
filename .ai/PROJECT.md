@@ -21,6 +21,11 @@ This fork (https://github.com/nikunjsingh93/ToRc) exists to run ToRc as a local 
 
 ## Technology Stack
 
+For JoltDesk's live prompt counter, `TORC_PROMPT_PROGRESS=1` adds llama.cpp-style `prompt_progress` events to
+streaming chat completions for Inkling and Qwen. The completed count includes the cached prefix. The Qwen engine
+reports only the initial prompt, so resuming after a thinking cap cannot restart the counter. File metrics remain
+available independently through `TORC_METRICS`.
+
 - Language: Rust, edition 2024, Cargo workspace (`hwscan`, `format`, `kernels`, `model`). The desktop app
   (`desktop/`, Tauri + `ui/renderer/` web page) is a separate workspace and is not built or changed by this fork.
 - Windows ARM64 build: MSVC toolchain (`stable-aarch64-pc-windows-msvc`) with Visual Studio Build Tools and their

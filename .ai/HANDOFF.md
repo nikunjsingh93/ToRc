@@ -2,6 +2,13 @@
 
 ## Last Updated
 
+- 2026-11-26 (Codex): Inkling and the Qwen serving path stream llama.cpp-style `prompt_progress` on chat completions
+  with `TORC_PROMPT_PROGRESS=1`. The local Inkling and Ornith launchers enable it. The user verified Inkling in
+  JoltDesk. GPU-feature model and server tests passed (83 passed, 7 ignored combined). Inkling was still resident,
+  so Ornith was not loaded alongside it. Windows held the shared executable open, so the Ornith launcher points at
+  the new build copied to `target/release/torc-server-ornith.exe`. Next: verify Ornith with a multi-block prompt, then
+  rebuild the shared executable when idle and point the Ornith launcher back at it.
+
 - Date: 2026-11-22
 - Agent: Claude Code (Claude Opus 5.5)
 
