@@ -8,6 +8,10 @@ llama.cpp's image embeddings (plan step 1), only by answers. Code: `model/src/mo
 preprocessing, image ids, M-RoPE positions), hooks in `forward.rs` (`std_embed`), `layers/attn.rs` (`rope_slot`),
 `qwen/serve.rs` (loading, expansion, positions), `chat/format.rs` and the three API parsers (image parts).
 
+The Qwen server keeps each request's image rows until the reply is done. When a reasoning cap closes the thinking
+block, the continuation expands the same prompt with the same image rows. The next request clears those rows before
+encoding any images of its own.
+
 Section 2 below was settled from the transformers and llama.cpp sources (read through the web, not run) and by the
 result: positions are interleaved (pair s % 3: 0 time, 1 height, 2 width), image rows take time = base, height = base +
 row, width = base + column, text after continues at base + max(rows, cols); the tower uses 2-D RoPE (head dim 72: pairs

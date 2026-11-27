@@ -2,6 +2,11 @@
 
 ## Last Updated
 
+- 2026-11-27 (Codex): the Qwen server keeps image rows for the whole reply so the reasoning-cap continuation
+  can expand the original prompt again. Rebuilt the GPU-feature release server and started Ornith on port 8084
+  through its existing launcher. A streamed red-image request hit the two-token reasoning cap, answered red, and
+  ended with `stop`. The model and server tests passed (84 passed, 7 ignored). No launcher edit was needed.
+
 - 2026-11-26 (Codex): Inkling and the Qwen serving path stream llama.cpp-style `prompt_progress` on chat completions
   with `TORC_PROMPT_PROGRESS=1`. The local Inkling and Ornith launchers enable it. The user verified Inkling in
   JoltDesk. GPU-feature model and server tests passed (83 passed, 7 ignored combined). Inkling was still resident,

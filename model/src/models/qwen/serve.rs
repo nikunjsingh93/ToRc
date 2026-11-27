@@ -547,7 +547,8 @@ impl Engine {
         let mut bt: Vec<u32> = self.tok.bos().into_iter().chain(self.tok.encode(base, true)?).collect();
         // each image's placeholder becomes the ids of its rows (vision.rs)
         if let Some((_, pad)) = &self.mm {
-            bt = vision::expand(&bt, *pad, &std::mem::take(&mut self.images))?;
+            // A reply that reaches its reasoning cap expands the same prompt again when it resumes.
+            bt = vision::expand(&bt, *pad, &self.images)?;
         }
         let mut ids = bt.clone();
         ids.extend(self.tok.encode(opener, true)?);
