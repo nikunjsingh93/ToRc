@@ -238,8 +238,9 @@ fn main() {
     };
     // the CPU path gives the same bits whatever the block. With the NPU, a block's rows only go to it from 32 rows up,
     // so a different block size can move a prompt's short tail between the NPU and the CPU and change the last bits.
-    // There, each prompt must pick the same next token, and the largest logit difference is kept
-    let npu = model::switches::on("TORC_NPU");
+    // There, each prompt must pick the same next token, and the largest logit difference is kept. On two machines the
+    // worker's NPU counts too (its hello says whether it has one): its layers' bits move the same way
+    let npu = model::switches::on("TORC_NPU") || model::pipe::worker_hw().is_some_and(|(_, n)| n);
     let argmax = |l: &[f32]| (0..l.len()).max_by(|&a, &b| l[a].total_cmp(&l[b])).unwrap_or(0);
     // per block measured: its speeds, per-text speeds, bits identical to the rule's, same next tokens, largest
     // difference

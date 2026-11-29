@@ -46,8 +46,8 @@ the pair).
    measured on the default itself, by at least 2.5%, and is no slower than the default on any of the texts. Ties
    keep the default.
 5. **Correctness.** Every candidate's decoded logits are compared with the default's bit for bit on the CPU: none of
-   these settings may change the output, so a difference is a bug, and that candidate is not used. With the NPU on,
-   each prompt must pick the same next token.
+   these settings may change the output, so a difference is a bug, and that candidate is not used. With the NPU on
+   (on either machine, for two), each prompt must pick the same next token.
 
 ## Where results live
 
