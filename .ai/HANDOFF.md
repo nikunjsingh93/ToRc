@@ -32,8 +32,10 @@
   user's request (only the `.torc` is kept; re-download it from prism-ml to reconvert).
   Later the same day the user removed the model: the `.torc`, its folder and the launcher are deleted. The code
   (hadamard.rs, the Q2_0 decode kernel) is committed on `custom` and pushed; it is inert without a folded file.
-  Only these files went in that commit; the other uncommitted changes in the tree (Inkling chat/serve/vision,
-  `runtime/plan.rs`, `torc-server.rs`, README, SWITCHES) predate this work and were left as they were.
+  The other changes that were uncommitted in the tree are now committed on `custom` too, in two commits: Inkling's
+  `inkling2_loop` layout, F16 projectors, Q8_0 float projections and opt-in streamed tool arguments
+  (`TORC_INKLING_STREAM_CALLS`, see the 2026-11-26 entry), and the draft planner stall handling backported from
+  upstream `0282ee8`. Workspace tests passed (27 suites) and fmt is clean before committing; nothing new was run live.
   Next, if Bonsai returns: prompt reading (the multi-vector Q2_0 path is compute-bound: try SMMLA/i8mm as nvfp4
   does), then a numerical check against stock llama.cpp b11556+. The user also asked about Qwen3.8 27B Q4: as a
   dense model it should write ~6-7 tok/s here (estimate); MoE models remain the recommendation.
