@@ -168,10 +168,22 @@ pub fn npu_hot_default() -> usize {
     npu_defaults().map_or(16, |d| d.1)
 }
 
-/// The prompt block by rule: 128 on the two-machine pipeline, with the NPU or not; with the NPU tier on one machine
-/// the model's own default (npu_defaults), else 256; and 512 on one machine's CPU.
+/// An engine's own block rule, when it has one (set_block_rule); 0: the qwen engine's (block_rule).
+static OWN_RULE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Records the loaded engine's own block rule (Inkling 2: 512 on one machine, 256 on two), for block() and torc-tune.
+pub fn set_block_rule(b: usize) {
+    OWN_RULE.store(b, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The prompt block by rule: the loaded engine's own when it set one (set_block_rule). Else the qwen engine's: 128 on
+/// the two-machine pipeline, with the NPU or not; with the NPU tier on one machine the model's own default
+/// (npu_defaults), else 256; and 512 on one machine's CPU.
 pub fn block_rule() -> usize {
-    if crate::switches::given("TORC_PIPE") {
+    let own = OWN_RULE.load(std::sync::atomic::Ordering::Relaxed);
+    if own > 0 {
+        own
+    } else if crate::switches::given("TORC_PIPE") {
         128
     } else if crate::switches::on("TORC_NPU") {
         npu_defaults().map_or(256, |d| d.0)

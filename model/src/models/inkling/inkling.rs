@@ -528,6 +528,10 @@ impl Ink {
             w.file.tensors.len(),
             n_ctx,
         );
+        // the prompt block a server reads with when neither TORC_BLOCK nor the tune file chose one (tune::block): 512
+        // on one machine, 256 on two (twice the blocks, so the two machines' halves overlap more)
+        crate::tune::set_block_rule(if crate::switches::given("TORC_PIPE") { 256 } else { 512 });
+        crate::tune::set_reads_block();
         let (dm, kvd) = (h.d_model, h.n_head_kv * h.head_dim);
         let mut layers = Vec::with_capacity(h.n_layer);
         for l in 0..h.n_layer {
