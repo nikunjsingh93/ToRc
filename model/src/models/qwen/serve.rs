@@ -18,6 +18,7 @@
 //! drafts, sampled or greedy.
 
 use super::sample::Sampling;
+use super::vision;
 use crate::api;
 use crate::chat::json_calls;
 use crate::plan::{Plans, conf};
@@ -29,6 +30,8 @@ use std::io::Write;
 struct Engine {
     m: crate::Model,
     tok: crate::tok::Tokenizer,
+    mm: Option<(vision::Mmproj, u32)>,
+    images: Vec<Vec<u32>>,
     nv: usize,
     stops: Vec<u32>,
     /// the tokens the model's state has read, in order
@@ -153,6 +156,13 @@ impl Engine {
     /// `from` on (the rows before it are filled already, see mtp_fill_to). Returns the last row, which mtp_start runs
     /// in full with the reply's first token, or None if the log does not cover those positions.
     fn mtp_fill(&mut self, ids: &[u32], start: usize, from: usize) -> format::Result<Option<Vec<f32>>> {
+        let text_ids;
+        let ids = if let Some((_, pad)) = &self.mm {
+            text_ids = ids.iter().map(|&id| vision::text_id(id, *pad)).collect::<Vec<_>>();
+            &text_ids[..]
+        } else {
+            ids
+        };
         let last = ids.len() - 1;
         let dm = self.m.hidden_width();
         let Some((s0, log)) = self.m.take_hidden_log() else { return Ok(None) };
@@ -171,6 +181,13 @@ impl Engine {
     /// saved at `to`. The file carries the block's cache, and a server that loads it drafts over those rows without
     /// having read them. Returns the row mtp_fill goes on from: `to`, or `start` if the log does not hold the rows.
     fn mtp_fill_to(&mut self, ids: &[u32], start: usize, to: usize) -> format::Result<usize> {
+        let text_ids;
+        let ids = if let Some((_, pad)) = &self.mm {
+            text_ids = ids.iter().map(|&id| vision::text_id(id, *pad)).collect::<Vec<_>>();
+            &text_ids[..]
+        } else {
+            ids
+        };
         Ok(if self.m.mtp_fill_logged(&ids[start + 1..=to], start as u32)? { to } else { start })
     }
 
@@ -409,11 +426,16 @@ impl Engine {
         opener: &str,
         max: usize,
         think: bool,
+        cap: Option<usize>,
+        extra: &[u32],
         sp: &mut Sampling,
         emit: &mut dyn FnMut(bool, &str) -> bool,
+        tools: &[Value],
+        on_call: &mut dyn FnMut(crate::serve::CallPiece) -> bool,
+        progress: Option<&mut crate::serve::PromptProgress<'_>>,
     ) -> format::Result<(usize, usize, usize, &'static str, Vec<String>)> {
         self.touched = false;
-        let r = self.run_seq(base, opener, max, think, sp, emit);
+        let r = self.run_seq(base, opener, max, think, cap, extra, sp, emit, tools, on_call, progress);
         if let Err(e) = &r
             && self.touched
         {
@@ -437,7 +459,11 @@ impl Engine {
     fn save_leaving(&mut self) {
         const MIN: usize = 512;
         let Some((mt, mk)) = self.mark.take() else { return };
-        if mt.len() < MIN || self.saved.contains(&mt) || crate::markfile::keep() == 0 {
+        if mt.iter().any(|&t| vision::is_row(t))
+            || mt.len() < MIN
+            || self.saved.contains(&mt)
+            || crate::markfile::keep() == 0
+        {
             self.mark = Some((mt, mk));
             return;
         }
@@ -518,13 +544,23 @@ impl Engine {
         opener: &str,
         max: usize,
         think: bool,
+        cap: Option<usize>,
+        extra: &[u32],
         sp: &mut Sampling,
         emit: &mut dyn FnMut(bool, &str) -> bool,
+        tools: &[Value],
+        on_call: &mut dyn FnMut(crate::serve::CallPiece) -> bool,
+        mut progress: Option<&mut crate::serve::PromptProgress<'_>>,
     ) -> format::Result<(usize, usize, usize, &'static str, Vec<String>)> {
         // a SentencePiece model's BOS first (llama.cpp adds it the same way)
-        let bt: Vec<u32> = self.tok.bos().into_iter().chain(self.tok.encode(base, true)?).collect();
+        let mut bt: Vec<u32> = self.tok.bos().into_iter().chain(self.tok.encode(base, true)?).collect();
+        if let Some((_, pad)) = &self.mm {
+            bt = vision::expand(&bt, *pad, &self.images)?;
+        }
         let mut ids = bt.clone();
         ids.extend(self.tok.encode(opener, true)?);
+        ids.extend_from_slice(extra);
+        vision::set_positions(&ids);
         let nd = self.tok.take_dropped();
         if nd > 0 {
             // a vocabulary-sliced model: the prompt is read without these characters, and the log says so rather than
@@ -624,6 +660,8 @@ impl Engine {
         crate::status::read_begin(total);
         let t0 = std::time::Instant::now();
         let (prof_a, attn_a) = (self.m.prof, attn_ns());
+        let mut reported = start;
+        let mut connected = progress.as_mut().is_none_or(|report| report(ids.len(), start, start, 0));
         let mut tb = t0;
         // the base, then the opener (once the state is pulled back and the mark taken); the last token is run as the
         // decode below
@@ -684,6 +722,13 @@ impl Engine {
                         let p1 = (p + (bi + 1) * bs).min(q);
                         let (done, el) = (p1 - start, t0.elapsed().as_secs_f64());
                         crate::status::read_done(done);
+                        if connected
+                            && p1 > reported
+                            && let Some(report) = &mut progress
+                        {
+                            reported = p1;
+                            connected = report(ids.len(), start, p1, t0.elapsed().as_millis() as u64);
+                        }
                         let rows = p1 - (p + bi * bs);
                         let (now, avg) = (rows as f64 / tb.elapsed().as_secs_f64(), done as f64 / el);
                         // a segment's last pass reads fewer rows than a block: it belongs to the progress line, but
@@ -700,6 +745,9 @@ impl Engine {
                     })
                 };
                 self.m.stream_pull = false;
+                if !connected {
+                    return Err(format::Error("client disconnected during prompt processing".into()));
+                }
                 match r {
                     // a chunk was read, so the tries count from zero again (a long prompt may meet several drops)
                     Ok(()) => {
@@ -763,6 +811,11 @@ impl Engine {
         let mut mtp_tail =
             if drafting && !(pipespec && max > 0) { self.mtp_fill(&ids, start, mtp_from)? } else { None };
         let prompt_s = t0.elapsed().as_secs_f64();
+        if let Some(report) = &mut progress
+            && !report(ids.len(), start, ids.len(), t0.elapsed().as_millis() as u64)
+        {
+            return Err(format::Error("client disconnected during prompt processing".into()));
+        }
         self.metric(json!({"event": "first_token", "reply": rn, "prompt_seconds": prompt_s}));
         // TORC_PROF=1: this machine's share of the prompt, then of the reply, per row or token (the main machine's side
         // of what the worker prints)
@@ -788,6 +841,8 @@ impl Engine {
         let (mut inside, mut nthink, mut trim) = (think, 0usize, false);
         // the calls the reply makes: the body of each <tool_call> .. </tool_call>, kept out of the text
         let (mut calls, mut call, mut in_tool) = (Vec::<String>::new(), Vec::<u8>::new(), false);
+        let streams = chat() == Chat::Qwen && crate::switches::on("TORC_QWEN_STREAM_CALLS");
+        let (mut cs, mut ncalls) = (None::<super::chat::CallStream>, 0usize);
         // a model with no tool-call tokens writes its calls as text: they are found in what would be sent
         let mut text_calls = matches!(chat(), Chat::Ernie | Chat::Kimi).then(json_calls::TextCalls::default);
         // the reply's own timing starts as the first token goes out. The time to it includes the pipelined
@@ -799,17 +854,35 @@ impl Engine {
                 reason = "stop";
                 break;
             }
-            if inside {
+            if inside && Some(t) != self.reason_end && cap.is_some_and(|b| nthink >= b) {
+                reason = "think_cap";
+                break;
+            }
+            if inside && Some(t) != self.reason_end {
                 nthink += 1;
             }
             if Some(t) == self.tool_start && !inside {
                 in_tool = true;
                 call.clear();
+                if streams {
+                    cs = Some(super::chat::CallStream::new(ncalls));
+                }
             } else if Some(t) == self.tool_end && in_tool {
                 in_tool = false;
                 calls.push(String::from_utf8_lossy(&call).into_owned());
+                if cs.take().is_some_and(|s| s.started()) {
+                    ncalls += 1;
+                }
             } else if in_tool {
                 call.extend(self.tok.decode(t));
+                if let Some(stream) = cs.as_mut() {
+                    let ok = std::str::from_utf8(&call).map_or_else(|e| e.valid_up_to(), str::len);
+                    let body = std::str::from_utf8(&call[..ok]).unwrap_or("");
+                    if !stream.feed(body, tools, on_call) {
+                        reason = "stop";
+                        break;
+                    }
+                }
             } else if Some(t) == self.reason_start {
                 // the tag itself is not text; a model that opens its own reasoning (LFM2) reasons from here
                 inside = true;
@@ -985,11 +1058,25 @@ impl Serve for Engine {
         &self.name
     }
 
+    fn effort_levels(&self) -> &'static [&'static str] {
+        if self.reasons && chat() == Chat::Qwen { &api::EFFORT_LEVELS } else { &[] }
+    }
+
     fn count(&self, c: &api::Chat) -> usize {
         self.tok.encode(&self.prompt_of(c), true).map_or(0, |v| v.len())
     }
 
     fn reply(&mut self, c: &api::Chat, emit: &mut dyn FnMut(bool, &str) -> bool) -> format::Result<Reply> {
+        self.reply_events(c, emit, &mut |_| true, None)
+    }
+
+    fn reply_events(
+        &mut self,
+        c: &api::Chat,
+        emit: &mut dyn FnMut(bool, &str) -> bool,
+        on_call: &mut dyn FnMut(crate::serve::CallPiece) -> bool,
+        progress: Option<&mut crate::serve::PromptProgress<'_>>,
+    ) -> format::Result<Reply> {
         let seed = c.seed.unwrap_or_else(|| {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64)
         });
@@ -1011,7 +1098,43 @@ impl Serve for Engine {
         } else {
             "<think>\n\n</think>\n\n"
         };
-        let (prompt, output, reasoning, finish, calls) = self.run(&text, opener, c.max, think, &mut sp, emit)?;
+        self.images.clear();
+        let images = vision::images_of(&c.msgs)?;
+        if !images.is_empty() {
+            let (projector, _) = self.mm.as_ref().ok_or_else(|| format::Error("Qwen vision is unavailable".into()))?;
+            for image in images {
+                self.images.push(vision::embed(projector, &image, vision::max_rows())?);
+            }
+        }
+        let cap = if think && chat() == Chat::Qwen && self.reason_end.is_some() { c.think_budget } else { None };
+        let (prompt, mut output, reasoning, mut finish, mut calls) =
+            self.run(&text, opener, c.max, think, cap, &[], &mut sp, emit, &c.tools, on_call, progress)?;
+        if finish == "think_cap" {
+            let (kept, replies, turns, (total, prompt_s, ttft_s, n1, secs1)) =
+                (self.kept, self.replies, self.turns, self.timed);
+            let mut extra = self.seen[prompt.min(self.seen.len())..].to_vec();
+            extra.extend(self.tok.encode("\n</think>\n\n", true)?);
+            eprintln!("torc-server: Qwen reasoning closed after {reasoning} tokens");
+            let (_, o2, _, f2, c2) = self.run(
+                &text,
+                opener,
+                c.max.saturating_sub(output),
+                false,
+                None,
+                &extra,
+                &mut sp,
+                emit,
+                &c.tools,
+                on_call,
+                None,
+            )?;
+            let (_, _, _, n2, secs2) = self.timed;
+            (self.kept, self.replies, self.turns, self.timed) =
+                (kept, replies, turns, (total, prompt_s, ttft_s, n1 + n2, secs1 + secs2));
+            output += o2;
+            finish = f2;
+            calls = c2;
+        }
         let calls = match chat() {
             Chat::Qwen => super::chat::read(&calls, &c.tools),
             Chat::Glm => crate::models::glm::chat::read(&calls, &c.tools),
@@ -1124,6 +1247,8 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
     let mut e = Engine {
         m,
         tok,
+        mm: None,
+        images: Vec::new(),
         nv,
         stops,
         seen: Vec::new(),
@@ -1149,6 +1274,25 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
         pl: crate::plan::planner(),
         timed: (0, 0.0, 0.0, 0, 0.0),
     };
+    let meta = format::meta::Meta::parse(&e.m.w.file.metadata).ok();
+    // TORC_MMPROJ=<mmproj .gguf>: images in requests (vision.rs); the Qwen chat format only
+    if let Some(p) = crate::switches::get("TORC_MMPROJ").filter(|p| !p.is_empty()) {
+        match (chat() == Chat::Qwen && !e.m.piped(), e.tok.find("<|image_pad|>"), vision::Mmproj::open(&p)) {
+            (true, Some(pad), Ok(mp)) if mp.out_dim() == e.m.h.d_model as usize => {
+                // the model's M-RoPE sections (rotation pairs for time, height, width), when its file gives them
+                if let Some(s) = meta.as_ref().and_then(|mm| mm.ints(&mm.arch_key("rope.dimension_sections")))
+                    && s.len() >= 3
+                {
+                    vision::set_sections([s[0] as usize, s[1] as usize, s[2] as usize]);
+                }
+                eprintln!("torc-server: vision on ({p}, at most {} rows an image)", vision::max_rows());
+                e.mm = Some((mp, pad));
+                vision::set_enabled(true);
+            }
+            (_, _, Ok(_)) => eprintln!("torc-server: TORC_MMPROJ ignored: this model has no matching image tokens"),
+            (_, _, Err(x)) => eprintln!("torc-server: TORC_MMPROJ ignored: {x}"),
+        }
+    }
     // MTP drafts are on by default for the qwen35moe and qwen3next blocks, and off for qwen4exp's (Flash Next)
     e.mtp_d = if e.m.mtp_std() { crate::switches::num("TORC_MTP").unwrap_or(8).min(16) } else { 0 };
     eprintln!(

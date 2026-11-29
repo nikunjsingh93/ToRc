@@ -10,10 +10,10 @@
 //! usual case, the reply's reasoning dropped) goes on from the mark; one that differs earlier is read from the
 //! nearest mark before, or from the start.
 
-use super::chat::{Reader, prompt};
+use super::chat::{Blocks, CallStream, Marks, prompt};
 use super::inkling::{BLOCK_MAX, Ink};
 use crate::api::Chat;
-use crate::serve::{Call, Reply, Serve};
+use crate::serve::{Call, CallPiece, Reply, Serve};
 use serde_json::Value;
 
 /// The marks kept: the ends of the last prompts read (on two machines, each in a worker mark slot of its own).
@@ -23,6 +23,7 @@ const _: () = assert!(MARKS <= crate::pipe::MARK_SLOTS);
 struct Engine {
     m: Ink,
     tok: crate::tok::Tokenizer,
+    tower: Option<(super::vision::Tower, u32)>,
     nv: usize,
     ctx: usize,
     /// the tokens the model has read, in order (its state is the one after them)
@@ -150,12 +151,36 @@ impl Serve for Engine {
         &self.name
     }
 
+    fn effort_levels(&self) -> &'static [&'static str] {
+        &crate::api::EFFORT_LEVELS
+    }
+
     fn count(&self, c: &Chat) -> usize {
         self.tok.encode(&prompt(c, &self.tok), true).map_or(0, |v| v.len())
     }
 
     fn reply(&mut self, c: &Chat, emit: &mut dyn FnMut(bool, &str) -> bool) -> format::Result<Reply> {
-        let ids = self.tok.encode(&prompt(c, &self.tok), true).unwrap_or_default();
+        self.reply_events(c, emit, &mut |_| true, None)
+    }
+
+    fn reply_events(
+        &mut self,
+        c: &Chat,
+        emit: &mut dyn FnMut(bool, &str) -> bool,
+        on_call: &mut dyn FnMut(CallPiece) -> bool,
+        mut progress: Option<&mut crate::serve::PromptProgress<'_>>,
+    ) -> format::Result<Reply> {
+        let mut ids = self.tok.encode(&prompt(c, &self.tok), true)?;
+        let images = crate::vision::images_of(&c.msgs)?;
+        if !images.is_empty() {
+            let (tower, pad) =
+                self.tower.as_ref().ok_or_else(|| format::Error("Inkling vision is unavailable".into()))?;
+            let rows = images
+                .iter()
+                .map(|image| tower.embed(image, crate::vision::max_rows()))
+                .collect::<format::Result<Vec<_>>>()?;
+            ids = crate::vision::expand(&ids, *pad, &rows)?;
+        }
         if ids.is_empty() {
             return Err(format::Error("the prompt could not be tokenized".into()));
         }
@@ -185,19 +210,31 @@ impl Serve for Engine {
             }
         };
         self.seen = ids[..keep].to_vec();
+        let mut connected = progress.as_mut().is_none_or(|report| report(ids.len(), keep, keep, 0));
         let mut p0 = keep;
         while p0 < ids.len() && !recovered {
             let p1 = (p0 + self.block).min(ids.len());
-            // only the last block's logits are needed (a piped earlier block does not wait for the worker)
+            // Only the last block needs logits.
             let ids_b = ids[p0..p1].to_vec();
             if let Err(e) = self.fwd(&ids_b, p0 as u32, if p1 == ids.len() { Some(&mut last) } else { None }) {
                 self.recover(&ids, &mut last, e)?;
                 recovered = true;
             }
             p0 = p1;
+            if !recovered
+                && connected
+                && let Some(report) = &mut progress
+            {
+                connected = report(ids.len(), keep, p0, tp.elapsed().as_millis() as u64);
+            }
         }
-        // after a recovery the whole prompt was read again
         let keep = if recovered { 0 } else { keep };
+        if recovered
+            && connected
+            && let Some(report) = &mut progress
+        {
+            connected = report(ids.len(), keep, ids.len(), tp.elapsed().as_millis() as u64);
+        }
         let read = ids.len() - keep;
         let prompt_s = tp.elapsed().as_secs_f64();
         self.seen = ids.clone();
@@ -218,32 +255,52 @@ impl Serve for Engine {
             self.marks.push((ids.len(), self.m.conv_state(), slot));
         }
         self.saved.read(&ids);
+        if !connected {
+            return Err(format::Error("client disconnected during prompt processing".into()));
+        }
         let tg = std::time::Instant::now();
         let (mut pend, mut n_out, mut n_think) = (Vec::<u8>::new(), 0usize, 0usize);
         let mut finish = "length";
-        let mut reader = Reader::new();
+        let marks = Marks::of(&self.tok).ok_or_else(|| format::Error("Inkling chat markers are missing".into()))?;
+        let mut reader = Blocks::new();
+        let mut calls_stream = (c.stream && crate::switches::on("TORC_INKLING_STREAM_CALLS")).then(CallStream::default);
         let mut pos = ids.len();
         let mut sp = crate::chat::serve::sampling(c);
         loop {
-            let t = sp.pick(&last);
+            let t = if c.think_budget.is_some_and(|budget| reader.thinking() && n_think >= budget) {
+                eprintln!("torc-server: Inkling reasoning closed after {n_think} tokens");
+                marks.end
+            } else {
+                sp.pick(&last)
+            };
             n_out += 1;
             if self.stops.contains(&t) {
                 finish = "stop";
                 break;
             }
-            pend.extend(self.tok.decode(t));
-            // send whole UTF-8 characters only; a character split across tokens is held for the next one
-            let cut = match std::str::from_utf8(&pend) {
-                Ok(_) => pend.len(),
-                Err(e) if e.error_len().is_none() => e.valid_up_to(),
-                Err(_) => pend.len(),
-            };
-            let piece = String::from_utf8_lossy(&pend[..cut]).into_owned();
-            pend.drain(..cut);
-            n_think += reader.thinking() as usize;
-            // the client has gone: the reply ends here
-            if !reader.push(&piece, emit) {
-                break;
+            n_think += usize::from(reader.thinking() && t != marks.end);
+            if reader.calling()
+                && [marks.model, marks.think, marks.text, marks.call, marks.end].contains(&t)
+                && let Some(stream) = &mut calls_stream
+            {
+                if !stream.valid(&reader) {
+                    return Err(format::Error("Inkling generated an incomplete or invalid tool call".into()));
+                }
+                *stream = CallStream::default();
+            }
+            if !reader.mark(t, &marks) {
+                pend.extend(self.tok.decode(t));
+                let cut = std::str::from_utf8(&pend).map_or_else(|e| e.valid_up_to(), str::len);
+                let piece = String::from_utf8_lossy(&pend[..cut]).into_owned();
+                pend.drain(..cut);
+                if !reader.push(&piece, emit) {
+                    break;
+                }
+                if let Some(stream) = &mut calls_stream
+                    && !stream.feed(&reader, on_call)
+                {
+                    break;
+                }
             }
             if n_out == max || pos + 1 >= self.ctx {
                 break;
@@ -260,7 +317,10 @@ impl Serve for Engine {
         self.kept = keep;
         self.timed = (read, prompt_s, prompt_s, n_out, tg.elapsed().as_secs_f64());
         self.replies += 1;
-        reader.finish(emit);
+        if calls_stream.as_ref().is_some_and(|stream| !stream.valid(&reader)) {
+            return Err(format::Error("Inkling generated an incomplete or invalid tool call".into()));
+        }
+        reader.finish();
         let calls: Vec<Call> = reader
             .calls
             .iter()
@@ -322,6 +382,7 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
     let mut e = Engine {
         m,
         tok,
+        tower: None,
         nv,
         ctx,
         seen: Vec::new(),
@@ -342,6 +403,17 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
             eprintln!("{}", er.0);
             std::process::exit(1)
         });
+        if let Some(path) = crate::switches::get("TORC_MMPROJ") {
+            match (e.pipe.is_none(), e.tok.find(super::chat::IMAGE), super::vision::Tower::open(&path)) {
+                (true, Some(pad), Ok(tower)) if tower.out_dim() == e.m.h.d_model => {
+                    e.tower = Some((tower, pad));
+                    crate::vision::set_enabled(true);
+                    eprintln!("torc-server: Inkling vision on ({path})");
+                }
+                (_, _, Err(error)) => eprintln!("torc-server: Inkling vision: {error}"),
+                _ => eprintln!("torc-server: Inkling vision needs a matching projector and one machine"),
+            }
+        }
         // two machines read in blocks of 256 unless TORC_BLOCK says otherwise: twice the blocks, so the two machines'
         // halves overlap more
         if e.pipe.is_some() && !crate::switches::given("TORC_BLOCK") {
@@ -350,7 +422,7 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
         // saved chats on disk: on one machine (a pipeline worker's half of the state is not saved with them) and
         // without the GPU tier (whose 16-bit copy of the keys and values a load would not refill)
         e.saved = crate::chat::saved::Saved::new(
-            e.pipe.is_none() && e.m.saves_whole_state(),
+            e.pipe.is_none() && e.tower.is_none() && e.m.saves_whole_state(),
             &e.m.w.file.header.model_id,
             "inkling2",
         );

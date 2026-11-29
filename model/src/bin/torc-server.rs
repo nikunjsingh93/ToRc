@@ -32,7 +32,7 @@
 //! architecture.
 
 use model::api;
-use model::chat::serve::{Reply, Serve, tool_calls};
+use model::chat::serve::{CallPiece, Reply, Serve, tool_calls};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -280,8 +280,16 @@ fn status_key_refused(has_key: bool) -> String {
 }
 
 /// The loaded model as /v1/models lists it.
+static EFFORT_LEVELS: std::sync::OnceLock<&'static [&'static str]> = std::sync::OnceLock::new();
+
 fn model_entry(name: &str) -> Value {
-    json!({"id": name, "object": "model", "created": CREATED.get().copied().unwrap_or(0), "owned_by": "torc"})
+    let mut entry =
+        json!({"id": name, "object": "model", "created": CREATED.get().copied().unwrap_or(0), "owned_by": "torc"});
+    if let Some(levels) = EFFORT_LEVELS.get().filter(|levels| !levels.is_empty()) {
+        entry["supports_reasoning"] = json!(true);
+        entry["reasoning_effort_levels"] = json!(levels);
+    }
+    entry
 }
 
 /// A path segment with its %XX escapes undone ("Llama%203" is "Llama 3"); a bad escape is kept as written.
@@ -604,11 +612,25 @@ impl Serve for Noted<'_> {
         self.0.name()
     }
 
+    fn effort_levels(&self) -> &'static [&'static str] {
+        self.0.effort_levels()
+    }
+
     fn count(&self, c: &api::Chat) -> usize {
         self.0.count(c)
     }
 
     fn reply(&mut self, c: &api::Chat, emit: &mut dyn FnMut(bool, &str) -> bool) -> format::Result<Reply> {
+        self.reply_events(c, emit, &mut |_| true, None)
+    }
+
+    fn reply_events(
+        &mut self,
+        c: &api::Chat,
+        emit: &mut dyn FnMut(bool, &str) -> bool,
+        call: &mut dyn FnMut(CallPiece) -> bool,
+        progress: Option<&mut model::chat::serve::PromptProgress<'_>>,
+    ) -> format::Result<Reply> {
         let (task, asked, client) = {
             let mut st = state();
             st.busy = true;
@@ -626,22 +648,27 @@ impl Serve for Noted<'_> {
         // of four thousand tokens is not kept here for a page that shows the first two hundred characters of it
         let mut opening = String::new();
         let mut thinking = String::new();
-        let r = self.0.reply(c, &mut |reasoning, t| {
-            if !t.is_empty() {
-                state().decoded += 1;
-                if model::status::note_token() {
-                    // the first token of a reply: the prompt is read, and the interval that matters from here is the
-                    // writing of the answer
-                    model::status::read_end();
+        let r = self.0.reply_events(
+            c,
+            &mut |reasoning, t| {
+                if !t.is_empty() {
+                    state().decoded += 1;
+                    if model::status::note_token() {
+                        // the first token of a reply: the prompt is read, and the interval that matters from here is the
+                        // writing of the answer
+                        model::status::read_end();
+                    }
+                    if opening.len() < 4 * model::status::SNIPPET && !reasoning {
+                        opening.push_str(t);
+                    } else if reasoning && thinking.len() < 4 * model::status::SNIPPET {
+                        thinking.push_str(t);
+                    }
                 }
-                if opening.len() < 4 * model::status::SNIPPET && !reasoning {
-                    opening.push_str(t);
-                } else if reasoning && thinking.len() < 4 * model::status::SNIPPET {
-                    thinking.push_str(t);
-                }
-            }
-            emit(reasoning, t)
-        });
+                emit(reasoning, t)
+            },
+            call,
+            progress,
+        );
         let (pn, ps, first, wn, ws) = self.0.timed();
         let kept = self.0.kept();
         let mut st = state();
@@ -1002,17 +1029,72 @@ fn complete(e: &mut dyn Serve, s: &mut TcpStream, a: Api, c: api::Chat) {
             };
             if c.stream {
                 send(&format!("data: {}\n\n", chunk(json!({"role": "assistant"}), Value::Null)));
-                let r = e.reply(&c, &mut |rs, t| {
-                    let d = if rs { json!({"reasoning_content": t}) } else { json!({"content": t}) };
-                    send(&format!("data: {}\n\n", chunk(d, Value::Null)))
-                });
+                let send = std::cell::RefCell::new(&mut send);
+                let sent = std::cell::RefCell::new(Vec::<String>::new());
+                let mut progress = |total, cache, processed, time_ms| {
+                    let event = json!({"id": id, "object": "chat.completion.chunk", "model": name, "choices": [],
+                        "prompt_progress": {"total": total, "cache": cache, "processed": processed, "time_ms": time_ms}});
+                    send.borrow_mut()(&format!("data: {event}\n\n"))
+                };
+                let r = e.reply_events(
+                    &c,
+                    &mut |rs, t| {
+                        let d = if rs { json!({"reasoning_content": t}) } else { json!({"content": t}) };
+                        send.borrow_mut()(&format!("data: {}\n\n", chunk(d, Value::Null)))
+                    },
+                    &mut |p| {
+                        let d = match p {
+                            CallPiece::Start { index, name } => {
+                                let mut sent = sent.borrow_mut();
+                                let n = sent.len().max(index + 1);
+                                sent.resize(n, String::new());
+                                json!([{"index": index, "id": format!("call_{index}"), "type": "function",
+                                    "function": {"name": name, "arguments": ""}}])
+                            }
+                            CallPiece::Args { index, text } => {
+                                if let Some(a) = sent.borrow_mut().get_mut(index) {
+                                    a.push_str(text);
+                                }
+                                json!([{"index": index, "function": {"arguments": text}}])
+                            }
+                        };
+                        send.borrow_mut()(&format!("data: {}\n\n", chunk(json!({"tool_calls": d}), Value::Null)))
+                    },
+                    model::switches::on("TORC_PROMPT_PROGRESS").then_some(&mut progress),
+                );
+                let send = send.into_inner();
                 match r {
                     Ok(Reply { prompt: np, output: nr, reasoning: nt, finish: fin, calls }) => {
-                        if !calls.is_empty() {
-                            send(&format!(
-                                "data: {}\n\n",
-                                chunk(json!({"tool_calls": tool_calls(&calls)}), Value::Null)
-                            ));
+                        // what the finished calls add to what went out while they were written: the rest of a call's
+                        // arguments, or a whole call that was not streamed
+                        let sent = sent.into_inner();
+                        let all = tool_calls(&calls);
+                        for (i, tc) in all.as_array().into_iter().flatten().enumerate() {
+                            let args = tc["function"]["arguments"].as_str().unwrap_or("");
+                            let d = match sent.get(i) {
+                                None => tc.clone(),
+                                Some(so_far) if args.starts_with(so_far.as_str()) => {
+                                    if args.len() == so_far.len() {
+                                        continue;
+                                    }
+                                    json!({"index": i, "function": {"arguments": &args[so_far.len()..]}})
+                                }
+                                Some(so_far) => {
+                                    // Inkling sends its original JSON bytes, whose whitespace and key order may differ.
+                                    if let Ok(value) = serde_json::from_str::<Value>(so_far)
+                                        && serde_json::from_str::<Value>(args).is_ok_and(|args| args == value)
+                                    {
+                                        continue;
+                                    }
+                                    eprintln!(
+                                        "torc-server: call {i}'s streamed arguments ({} bytes) are not the start of its \
+                                         finished ones; the client has the streamed ones",
+                                        so_far.len()
+                                    );
+                                    continue;
+                                }
+                            };
+                            send(&format!("data: {}\n\n", chunk(json!({"tool_calls": [d]}), Value::Null)));
                         }
                         send(&format!("data: {}\n\n", chunk(json!({}), json!(fin))));
                         // the usage chunk (stream_options.include_usage) has no choices, as OpenAI sends it
@@ -1293,6 +1375,9 @@ fn listen(e: &mut dyn Serve, port: u16, ctx: usize) {
     // between requests: after TORC_IDLE_SAVE seconds without one (default 60, 0 = never) the current chat goes to disk
     // as well (save_leaving), so a reload or a restart comes back to it warm
     let idle = model::switches::num::<u64>("TORC_IDLE_SAVE").unwrap_or(60);
+    if model::switches::on("TORC_THINK_BUDGETS") {
+        let _ = EFFORT_LEVELS.set(e.effort_levels());
+    }
     let mut e = Noted(e);
     let mut last = std::time::Instant::now();
     loop {

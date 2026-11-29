@@ -22,6 +22,12 @@ pub fn from_responses(req: &Value) -> Chat {
                 match role {
                     // the system's words, wherever they appear, go first with the instructions
                     "system" | "developer" => system.push(text),
+                    // a user turn with images keeps its parts, so the server can read the images (vision.rs)
+                    _ if crate::vision::enabled()
+                        && it["content"].as_array().is_some_and(|a| a.iter().any(crate::vision::is_image_part)) =>
+                    {
+                        msgs.push(json!({"role": role, "content": it["content"]}))
+                    }
                     _ => msgs.push(json!({"role": role, "content": text})),
                 }
             }
@@ -71,6 +77,7 @@ pub fn from_responses(req: &Value) -> Chat {
         stream: req["stream"].as_bool().unwrap_or(false),
         think,
         effort: req["reasoning"]["effort"].as_str().map(str::to_string),
+        think_budget: super::think_budget(req["reasoning"]["effort"].as_str(), None),
         show_reasoning: think != Some(false) && req["reasoning"]["summary"].is_string(),
         temperature: req["temperature"].as_f64().unwrap_or(0.0) as f32,
         top_p: req["top_p"].as_f64().unwrap_or(1.0) as f32,

@@ -121,9 +121,21 @@ pub struct Reply {
     pub calls: Vec<Call>,
 }
 
+/// Reports the total, cached and read prompt tokens and elapsed milliseconds.
+pub type PromptProgress<'a> = dyn FnMut(usize, usize, usize, u64) -> bool + 'a;
+
+pub enum CallPiece<'a> {
+    Start { index: usize, name: &'a str },
+    Args { index: usize, text: &'a str },
+}
+
 pub trait Serve {
     /// The model's name, as /v1/models lists it.
     fn name(&self) -> &str;
+
+    fn effort_levels(&self) -> &'static [&'static str] {
+        &[]
+    }
 
     /// The request's prompt in tokens.
     fn count(&self, c: &Chat) -> usize;
@@ -131,6 +143,16 @@ pub trait Serve {
     /// Reads the request's prompt and writes its reply, handing each piece of text to `emit` (true for reasoning).
     /// `emit` returns false once the client has gone, and the reply stops there.
     fn reply(&mut self, c: &Chat, emit: &mut dyn FnMut(bool, &str) -> bool) -> format::Result<Reply>;
+
+    fn reply_events(
+        &mut self,
+        c: &Chat,
+        emit: &mut dyn FnMut(bool, &str) -> bool,
+        _call: &mut dyn FnMut(CallPiece) -> bool,
+        _progress: Option<&mut PromptProgress<'_>>,
+    ) -> format::Result<Reply> {
+        self.reply(c, emit)
+    }
 
     /// The last prompt's tokens that were not read again.
     fn kept(&self) -> usize;

@@ -873,6 +873,12 @@ impl Ink {
                 let mut x = vec![0.0f32; n * dm];
                 let mut row = vec![0.0f32; emb.shape().0];
                 for (t, &tok) in tokens.iter().enumerate() {
+                    if crate::vision::is_row(tok) {
+                        if !crate::vision::copy_row(tok, &mut x[t * dm..(t + 1) * dm]) {
+                            return err("an image in the prompt is no longer known (send it again)");
+                        }
+                        continue;
+                    }
                     if tok as usize >= h.n_vocab {
                         return err("token out of range");
                     }

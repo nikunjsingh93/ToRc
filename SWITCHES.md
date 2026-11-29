@@ -149,7 +149,13 @@ The switches are read once, when the program starts, so changing one means start
 | `TORC_TRACE_ROUTES` | diagnostic | `1`: each token's best six experts with their router logits |
 | `TORC_ROUTER_F32` | diagnostic | `1`: router logits from an f32 copy of the router, a test of the fp16 copy's rounding (changes the bits) |
 | `TORC_BENCH_NT`, `TORC_BENCH_OFF` | diagnostic | the kernel benches in `kernels/tests`: threads, and the first CPU they are pinned from |
+| `TORC_MMPROJ`, `TORC_VISION_TOKENS` | setting | images in requests (Qwen3.6-35B-A3B and kin; Inkling 2 with its `inkling2v` projector, fork addition): the model's vision projector (`mmproj-*.gguf`, `qwen3vl_merger` or `inkling2v`); the most rows one image may take (default 576, each 32 x 32 pixels of the picture; the cost grows with the square). Off unless `TORC_MMPROJ` is set |
+| `TORC_VISION_PROF`, `TORC_TEST_IMAGE`, `TORC_VISION_OUT` | development | the vision tower's time per phase after each image; an image and a rows file for the `vision_probe` test (`cargo test --release -p torc-model --lib vision_probe -- --ignored --nocapture`, with `TORC_MMPROJ`), which times the tower and compares its rows with the saved ones |
 | `TORC_METRICS` | diagnostic | server per-request timings |
+| `TORC_THINK_BUDGETS`, `TORC_THINK_LOW`, `TORC_THINK_MEDIUM` | setting | limit Inkling and Qwen reasoning blocks (off); low and medium caps default to 256 and 1536 tokens |
+| `TORC_PROMPT_PROGRESS` | setting | stream prompt counts for Inkling and Qwen chat completions (off) |
+| `TORC_QWEN_STREAM_CALLS` | setting | stream Qwen tool arguments during generation (off) |
+| `TORC_INKLING_STREAM_CALLS` | setting | stream Inkling tool arguments during generation (off) |
 | `TORC_ROUTES`, `TORC_NPU_PROFILE_OUT` | diagnostic | write every call's expert routes; write a usage file of expert counts |
 | `TORC_PLANLOG`, `TORC_DRAFT_LOG`, `TORC_NPU_VERBOSE` | diagnostic | drafting planner and drafter logs; NPU detail |
 | `TORC_MTP_FILLHASH` | diagnostic | hash of the MTP fill, for checking it |

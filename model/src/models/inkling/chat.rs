@@ -13,6 +13,7 @@ use crate::chat::format::{calls_of, text_of};
 use crate::serve::{defused, defused_tools};
 use serde_json::Value;
 
+pub const IMAGE: &str = "<|unused_200054|>";
 const END: &str = "<|end_message|>";
 const THINK: &str = "<|content_thinking|>";
 const TEXT: &str = "<|content_text|>";
@@ -105,9 +106,9 @@ pub fn prompt(c: &Chat, tok: &crate::tok::Tokenizer) -> String {
                         (tc["id"].as_str() == Some(id)).then(|| tc["function"]["name"].as_str().map(str::to_string))?
                     })
                 });
-                s += &format!("<|message_tool|>{}{TEXT}{content}{END}", name.unwrap_or_default());
+                parts(&mut s, m, &format!("<|message_tool|>{}", name.unwrap_or_default()), &content);
             }
-            _ => s += &format!("<|message_user|>{TEXT}{content}{END}"),
+            _ => parts(&mut s, m, "<|message_user|>", &content),
         }
     }
     if !said {
@@ -116,108 +117,217 @@ pub fn prompt(c: &Chat, tok: &crate::tok::Tokenizer) -> String {
     s
 }
 
-#[derive(PartialEq)]
-enum Part {
-    /// between messages: the role token and the content token are still to come
+/// The native template puts image and text parts in their own blocks.
+fn parts(out: &mut String, message: &Value, header: &str, text: &str) {
+    if crate::vision::enabled()
+        && let Some(parts) = message["content"].as_array()
+        && parts.iter().any(crate::vision::is_image_part)
+    {
+        for part in parts {
+            if crate::vision::is_image_part(part) {
+                out.push_str(&format!("{header}<|content_image|>{IMAGE}{END}"));
+            } else if let Some(text) = part["text"].as_str() {
+                out.push_str(&format!("{header}{TEXT}{text}{END}"));
+            }
+        }
+    } else {
+        out.push_str(&format!("{header}{TEXT}{text}{END}"));
+    }
+}
+
+/// What a reply's block is.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    /// before a content token: the header's text (a call's function name) is being read
     Header,
-    Thinking,
+    Think,
     Text,
     Call,
 }
 
-/// Reads the reply as the model writes it, message by message: reasoning and text go to the client as what they
-/// are, and a call is collected.
-pub struct Reader {
-    held: String,
-    part: Part,
-    /// the calls made: the tool's name and its arguments as JSON text
-    pub calls: Vec<(String, String)>,
+/// The reader of a reply, a token at a time: it sends the thinking and the text as they come, and collects the calls.
+pub struct Blocks {
+    kind: Kind,
+    /// the header's text (a call's name), and a call's body
+    head: String,
     body: String,
+    pub calls: Vec<(String, String)>,
 }
 
-impl Reader {
-    pub fn new() -> Self {
-        Reader { held: String::new(), part: Part::Header, calls: Vec::new(), body: String::new() }
+/// Finds the opening brace of the arguments object without mistaking a string value for a key.
+fn args_start(body: &str) -> Option<usize> {
+    let mut rest = body.trim_start().strip_prefix('{')?;
+    loop {
+        let mut key = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+        let name = key.next()?.ok()?;
+        rest = rest[key.byte_offset()..].trim_start().strip_prefix(':')?.trim_start();
+        if name == "args" {
+            return rest.starts_with('{').then(|| body.len() - rest.len());
+        }
+        let mut value = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+        value.next()?.ok()?;
+        rest = rest[value.byte_offset()..].trim_start().strip_prefix(',')?;
     }
+}
 
-    /// Whether what is being written now is reasoning.
-    pub fn thinking(&self) -> bool {
-        self.part == Part::Thinking
-    }
+/// Streams the original argument bytes, scanning each byte once after the object starts.
+#[derive(Default)]
+pub struct CallStream {
+    start: Option<usize>,
+    end: usize,
+    depth: usize,
+    quoted: bool,
+    escaped: bool,
+}
 
-    fn out(&mut self, text: &str, emit: &mut dyn FnMut(bool, &str) -> bool) -> bool {
-        if self.part == Part::Call {
-            self.body += text;
+impl CallStream {
+    pub fn feed(&mut self, blocks: &Blocks, emit: &mut dyn FnMut(crate::serve::CallPiece) -> bool) -> bool {
+        use crate::serve::CallPiece;
+        if blocks.kind != Kind::Call {
             return true;
         }
-        text.is_empty() || emit(self.part == Part::Thinking, text)
-    }
-
-    /// Takes the next piece of the reply. False once the client has gone.
-    pub fn push(&mut self, piece: &str, emit: &mut dyn FnMut(bool, &str) -> bool) -> bool {
-        self.held += piece;
-        loop {
-            if self.part == Part::Header {
-                // the first content token decides what the message is
-                let found = [(THINK, Part::Thinking), (TEXT, Part::Text), (CALL, Part::Call)]
-                    .into_iter()
-                    .filter_map(|(mark, part)| self.held.find(mark).map(|at| (at, mark.len(), part)))
-                    .min_by_key(|f| f.0);
-                let Some((at, len, part)) = found else { return true };
-                self.held.drain(..at + len);
-                self.part = part;
-                continue;
+        let index = blocks.calls.len();
+        let body = &blocks.body;
+        if self.start.is_none() {
+            let Some(start) = args_start(body) else { return true };
+            let name = blocks.head.trim();
+            if name.is_empty() {
+                return true;
             }
-            if let Some(e) = self.held.find(END) {
-                let body = self.held[..e].to_string();
-                self.held.drain(..e + END.len());
-                if !self.out(&body, emit) {
-                    return false;
+            self.start = Some(start);
+            self.end = start + 1;
+            self.depth = 1;
+            if !emit(CallPiece::Start { index, name }) || !emit(CallPiece::Args { index, text: "{" }) {
+                return false;
+            }
+        }
+        let from = self.end;
+        while self.depth > 0 && self.end < body.len() {
+            let byte = body.as_bytes()[self.end];
+            self.end += 1;
+            if self.escaped {
+                self.escaped = false;
+            } else if self.quoted {
+                self.escaped = byte == b'\\';
+                self.quoted = byte != b'"';
+            } else {
+                match byte {
+                    b'"' => self.quoted = true,
+                    b'{' | b'[' => self.depth += 1,
+                    b'}' | b']' => self.depth -= 1,
+                    _ => {}
                 }
-                self.close();
-                continue;
-            }
-            // keep back an ending that could be the start of the end marker
-            let keep = (1..END.len().min(self.held.len() + 1))
-                .rev()
-                .find(|&n| {
-                    self.held.is_char_boundary(self.held.len() - n)
-                        && END.starts_with(&self.held[self.held.len() - n..])
-                })
-                .unwrap_or(0);
-            let body: String = self.held.drain(..self.held.len() - keep).collect();
-            return self.out(&body, emit);
-        }
-    }
-
-    /// The message being written is over: a call's JSON gives its name and arguments.
-    fn close(&mut self) {
-        if std::mem::replace(&mut self.part, Part::Header) == Part::Call {
-            let body = std::mem::take(&mut self.body);
-            if let Ok(v) = serde_json::from_str::<Value>(body.trim())
-                && let Some(name) = v["name"].as_str()
-            {
-                let args = if v["args"].is_object() { v["args"].to_string() } else { "{}".to_string() };
-                self.calls.push((name.to_string(), args));
             }
         }
+        from == self.end || emit(CallPiece::Args { index, text: &body[from..self.end] })
     }
 
-    /// The end of the reply: what was kept back goes out, and a call being written is complete.
-    pub fn finish(&mut self, emit: &mut dyn FnMut(bool, &str) -> bool) {
-        let rest = std::mem::take(&mut self.held);
-        if self.part == Part::Header {
-            // no content token ever came: plain text
-            self.part = Part::Text;
-        }
-        self.out(&rest, emit);
-        self.close();
+    /// Validate the wrapper before accepting a call whose argument deltas have already been sent.
+    pub fn valid(&self, blocks: &Blocks) -> bool {
+        self.start.is_none_or(|start| {
+            let raw = serde_json::from_str::<Value>(&blocks.body[start..self.end]).ok();
+            let parsed = serde_json::from_str::<Value>(&blocks.body).ok();
+            raw.as_ref().is_some_and(Value::is_object) && raw.as_ref() == parsed.as_ref().and_then(|v| v.get("args"))
+        })
     }
 }
 
-impl Default for Reader {
+/// The tokens that steer the reader, by id.
+#[derive(Clone, Copy)]
+pub struct Marks {
+    pub model: u32,
+    pub think: u32,
+    pub text: u32,
+    pub call: u32,
+    pub end: u32,
+}
+
+impl Marks {
+    pub fn of(tok: &crate::tok::Tokenizer) -> Option<Marks> {
+        Some(Marks {
+            model: tok.find("<|message_model|>")?,
+            think: tok.find("<|content_thinking|>")?,
+            text: tok.find("<|content_text|>")?,
+            call: tok.find("<|content_invoke_tool_json|>")?,
+            end: tok.find("<|end_message|>")?,
+        })
+    }
+}
+
+impl Default for Blocks {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Blocks {
+    pub fn new() -> Blocks {
+        Blocks { kind: Kind::Text, head: String::new(), body: String::new(), calls: Vec::new() }
+    }
+
+    /// Whether the reader is inside a thinking block.
+    pub fn thinking(&self) -> bool {
+        self.kind == Kind::Think
+    }
+
+    pub fn calling(&self) -> bool {
+        self.kind == Kind::Call
+    }
+
+    /// A marker token: true if it was one (the caller then sends nothing for it).
+    pub fn mark(&mut self, t: u32, m: &Marks) -> bool {
+        if t == m.model {
+            self.finish_call();
+            self.kind = Kind::Header;
+            self.head.clear();
+        } else if t == m.think {
+            self.kind = Kind::Think;
+        } else if t == m.text {
+            self.kind = Kind::Text;
+        } else if t == m.call {
+            self.kind = Kind::Call;
+            self.body.clear();
+        } else if t == m.end {
+            self.finish_call();
+            self.kind = Kind::Header;
+            self.head.clear();
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// The text of an ordinary token: sent as reasoning or text, or kept as a header or a call's body.
+    pub fn push(&mut self, piece: &str, emit: &mut dyn FnMut(bool, &str) -> bool) -> bool {
+        match self.kind {
+            Kind::Header => {
+                self.head += piece;
+                true
+            }
+            Kind::Call => {
+                self.body += piece;
+                true
+            }
+            Kind::Think => piece.is_empty() || emit(true, piece),
+            Kind::Text => piece.is_empty() || emit(false, piece),
+        }
+    }
+
+    fn finish_call(&mut self) {
+        if self.kind == Kind::Call {
+            // the body is {"name": ..., "args": {...}}: the arguments are the call's
+            let args = match serde_json::from_str::<Value>(&self.body) {
+                Ok(v) => v["args"].to_string(),
+                Err(_) => "{}".to_string(),
+            };
+            self.calls.push((self.head.trim().to_string(), args));
+            self.body.clear();
+        }
+    }
+
+    /// The end of the reply: a call cut off by the limit is kept if its body parses.
+    pub fn finish(&mut self) {
+        self.finish_call();
     }
 }
 
@@ -225,40 +335,65 @@ impl Default for Reader {
 mod tests {
     use super::*;
 
-    fn read(pieces: &[&str]) -> (String, String, Vec<(String, String)>) {
-        let (mut think, mut text) = (String::new(), String::new());
-        let mut r = Reader::new();
-        let mut emit = |t: bool, s: &str| {
-            if t {
-                think.push_str(s)
+    #[test]
+    fn tool_arguments_stream_before_the_call_finishes() {
+        use crate::serve::CallPiece;
+        let marks = Marks { model: 1, think: 2, text: 3, call: 4, end: 5 };
+        let mut blocks = Blocks::new();
+        let mut stream = CallStream::default();
+        blocks.mark(marks.model, &marks);
+        blocks.push("write", &mut |_, _| true);
+        blocks.mark(marks.call, &marks);
+        let mut calls = Vec::new();
+        let mut emit = |piece: CallPiece<'_>| {
+            calls.push(match piece {
+                CallPiece::Start { index: 0, name } => name.to_string(),
+                CallPiece::Args { index: 0, text } => text.to_string(),
+                _ => panic!("unexpected call index"),
+            });
+            true
+        };
+        let parts = [r#"{"name":"write","args":{"text":"here } \"#, r#"" and é","nested":[{"n":1}]}"#, "}"];
+        for part in &parts[..2] {
+            blocks.push(part, &mut |_, _| true);
+            assert!(stream.feed(&blocks, &mut emit));
+        }
+        assert!(!stream.valid(&blocks));
+        blocks.push(parts[2], &mut |_, _| true);
+        assert!(stream.feed(&blocks, &mut emit));
+        assert!(stream.valid(&blocks));
+        assert_eq!(calls[0], "write");
+        let args: Value = serde_json::from_str(&calls[1..].concat()).unwrap();
+        blocks.mark(marks.end, &marks);
+        assert_eq!(args, serde_json::from_str::<Value>(&blocks.calls[0].1).unwrap());
+    }
+    #[test]
+    fn sorted_json_is_compact() {
+        let v: Value = serde_json::from_str(r#"{"b": 1, "a": {"d": [1, 2], "c": "x"}}"#).unwrap();
+        assert_eq!(json_sorted(&v), r#"{"a":{"c":"x","d":[1,2]},"b":1}"#);
+    }
+
+    #[test]
+    fn separates_reasoning_and_visible_text() {
+        let marks = Marks { model: 1, think: 2, text: 3, call: 4, end: 5 };
+        let mut blocks = Blocks::new();
+        let mut text = String::new();
+        let mut thinking = String::new();
+        let mut emit = |reasoning, part: &str| {
+            if reasoning {
+                thinking.push_str(part);
             } else {
-                text.push_str(s)
+                text.push_str(part);
             }
             true
         };
-        for p in pieces {
-            r.push(p, &mut emit);
+        for (marker, part) in [(marks.think, "Let me see."), (marks.text, "Paris.")] {
+            blocks.mark(marks.model, &marks);
+            blocks.mark(marker, &marks);
+            assert!(blocks.push(part, &mut emit));
+            blocks.mark(marks.end, &marks);
         }
-        r.finish(&mut emit);
-        (think, text, r.calls)
-    }
-
-    #[test]
-    fn splits_thinking_text_and_calls() {
-        let (think, text, calls) = read(&[
-            "<|message_model|><|content_thinking|>Let me",
-            " see.<|end_",
-            "message|><|message_model|><|content_text|>Paris.<|end_message|>",
-            "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|>",
-        ]);
-        assert_eq!(think, "Let me see.");
+        assert_eq!(thinking, "Let me see.");
         assert_eq!(text, "Paris.");
-        assert_eq!(calls, vec![("get_weather".to_string(), "{\"city\":\"Paris\"}".to_string())]);
-    }
-
-    #[test]
-    fn sorted_json_is_compact() {
-        let v: Value = serde_json::from_str("{\"b\": 1, \"a\": {\"d\": [1, 2], \"c\": \"x\"}}").unwrap();
-        assert_eq!(json_sorted(&v), "{\"a\":{\"c\":\"x\",\"d\":[1,2]},\"b\":1}");
     }
 }

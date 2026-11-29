@@ -6,3 +6,5 @@ pub mod chat;
 pub mod inkling;
 pub mod pipe;
 pub mod serve;
+
+pub mod vision;
