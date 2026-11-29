@@ -23,6 +23,12 @@
 //! Protocol 5: OP_SAVE and OP_LOAD name a mark slot (0 for the server's last prompt, 1 for its system prompt), and
 //! "TPK1" asks the worker to save or load its layers' half of a state on its own disk (markfile.rs,
 //! Model::worker_mark).
+//!
+//! Protocol 11: an accepted hello's answer also carries the worker's machine (tune::machine, two u32s) and whether its
+//! NPU tier is on. "TPS1" sets the worker's tuned settings for the pair (guided, pinning, the reply's threads, each a
+//! value or NONE for "your own"), so a two-machine tune can try each candidate on both halves and a server can run
+//! the worker with the values that tune chose (TORC_PIPE_TUNED, tune.rs pair_value). A new connection that is not a
+//! resume puts the worker back on its own values.
 
 use format::{Result, err};
 use std::io::{Read, Write};
@@ -44,10 +50,15 @@ const HEADOP: u32 = 0x3144_4854;
 const HEAD_MAX_BLOCKS: usize = 256;
 pub const KEY_SAVE: u32 = 1;
 pub const KEY_LOAD: u32 = 2;
+/// A settings request ("TPS1", protocol 11): guided (0/1), pinning (0/1) and the reply's threads (0: all), each NONE
+/// for the worker's own value, then a word kept at zero. The worker answers one f32, 1.
+const SETOP: u32 = 0x3153_5054;
+/// In a settings request: this setting stays the worker's own.
+pub const NONE: u32 = u32::MAX;
 /// The pipe protocol version. Both machines must run the same one: any change to what goes over the wire (a new op,
 /// field or frame, or a different layout of the bytes) moves it on, so a mismatched pair refuses at the hello instead
 /// of misreading each other.
-const VERSION: u32 = 10;
+const VERSION: u32 = 11;
 /// In the hello's version word: the main machine is coming back after a broken connection, and the worker keeps its
 /// layers' state and marks (so a cut prompt resumes from a checkpoint, see reconnect_resume). Without it, a connection
 /// starts clean.
@@ -89,6 +100,14 @@ struct Link {
 }
 
 static LINK: OnceLock<Option<Link>> = OnceLock::new();
+
+/// The connected worker's machine (tune::machine) and whether its NPU tier is on, from its answer to the hello.
+static WORKER_HW: Mutex<Option<(u64, bool)>> = Mutex::new(None);
+
+/// The connected worker's machine and NPU state (None before a connection).
+pub fn worker_hw() -> Option<(u64, bool)> {
+    *WORKER_HW.lock().unwrap_or_else(|p| p.into_inner())
+}
 
 /// TCP keepalive on a pipe connection: probes after 20 s of silence, every 5 s, giving up after 6. A long prompt over a
 /// USB4 link can lose the connection on one side only: the worker gets a reset while the main machine's socket stays
@@ -186,10 +205,60 @@ fn connect(a: &str, resume: bool) -> std::result::Result<TcpStream, (bool, Strin
     if ok != 0 {
         return Err(refused("a different model or protocol".into()));
     }
+    let mut hw = [0u32; 3];
+    for v in &mut hw {
+        *v = read_u32(&mut s).map_err(|e| (false, format!("no answer from the worker at {a}: {e}")))?;
+    }
+    *WORKER_HW.lock().unwrap_or_else(|p| p.into_inner()) = Some((hw[0] as u64 | (hw[1] as u64) << 32, hw[2] != 0));
     if wctx < ctx {
         eprintln!("two boxes (pipeline): the worker's context is {wctx}, ours {ctx}: longer chats will fail there");
     }
+    if crate::switches::on("TORC_PIPE_TUNED") {
+        let v = pair_values();
+        if v != [NONE; 3] {
+            send_pair_on(&mut s, v).map_err(|e| (false, format!("settings to the worker at {a}: {e}")))?;
+            eprintln!("two boxes (pipeline): the worker runs this pair's tuned settings ({})", show_pair(v));
+        }
+    }
     Ok(s)
+}
+
+/// The tuned values this pair's worker should run with (TORC_PIPE_TUNED): guided, pinning and the reply's threads from
+/// this machine's tune file, for its two-machine layout and only where they were measured with this worker (machine
+/// and NPU state, tune::pair_value); NONE where there is no such value.
+fn pair_values() -> [u32; 3] {
+    let Some((machine, npu)) = worker_hw() else { return [NONE; 3] };
+    ["guided", "pin", "decode_threads"].map(|n| crate::tune::pair_value(n, machine, npu).map_or(NONE, |v| v as u32))
+}
+
+/// A settings request's values, as the log shows them.
+fn show_pair(v: [u32; 3]) -> String {
+    let f = |x: u32| if x == NONE { "its own".to_string() } else { x.to_string() };
+    format!("guided {}, pinned {}, reply threads {}", f(v[0]), f(v[1]), f(v[2]))
+}
+
+fn send_pair_on(s: &mut TcpStream, v: [u32; 3]) -> std::io::Result<()> {
+    let mut b = Vec::with_capacity(20);
+    for x in [SETOP, v[0], v[1], v[2], 0] {
+        b.extend(x.to_le_bytes());
+    }
+    s.write_all(&b)?;
+    let (_us, k) = (read_u32(s)?, read_u32(s)?);
+    let mut r = [0u8; 4];
+    s.read_exact(&mut r)?;
+    if k != 1 || f32::from_le_bytes(r) != 1.0 {
+        return Err(std::io::Error::other("the worker did not take the settings"));
+    }
+    Ok(())
+}
+
+/// Sets the worker's tuned settings (guided, pinning, the reply's threads; NONE: the worker's own), for torc-tune's
+/// candidates. Ok(false) when there is no worker.
+pub fn send_pair(v: [u32; 3]) -> Result<bool> {
+    let Some(cl) = client() else { return Ok(false) };
+    let mut s = cl.lock().unwrap_or_else(|p| p.into_inner());
+    send_pair_on(&mut s, v).map_err(io)?;
+    Ok(true)
 }
 
 /// The connection to the worker (TORC_PIPE), made on first use. A worker that refuses the hello stops the process,
@@ -652,12 +721,37 @@ pub trait Worker {
     fn usage_flush(&self) {}
 }
 
+/// The worker's settings from a main machine (SETOP): guided, pinning and the reply's threads, each NONE for this
+/// machine's own (`own`: its guided and pinning when it started serving; its reply threads are its own unforced).
+fn set_pair(v: [u32; 3], own: (bool, bool)) {
+    crate::moe::set_guided(if v[0] == NONE { own.0 } else { v[0] == 1 });
+    let pin = if v[1] == NONE { own.1 } else { v[1] == 1 };
+    if pin != crate::pool::pinned() {
+        crate::pool::set_pin(pin);
+    }
+    crate::pool::force_decode_width(if v[2] == NONE { usize::MAX } else { v[2] as usize });
+}
+
+/// Back to this machine's own settings (a new run).
+fn set_own(own: (bool, bool)) {
+    set_pair([NONE; 3], own);
+}
+
 /// The worker: serves requests in turn until the main machine hangs up, then takes the next connection (a new run,
 /// whose states start again from zero).
 pub fn serve<M: Worker>(m: &mut M, port: u16) -> Result<()> {
     let host = bind_host();
     let l = TcpListener::bind((host.as_str(), port)).map_err(io)?;
     eprintln!("two boxes (pipeline): serving layers on {host}:{port} (no authentication: a trusted link only)");
+    serve_on(m, l)
+}
+
+/// serve, on a listener already bound.
+fn serve_on<M: Worker>(m: &mut M, l: TcpListener) -> Result<()> {
+    // this machine's own values of the settings a main machine may set (SETOP), put back at every new run
+    let own = (crate::moe::guided(), crate::pool::pinned());
+    let npu = crate::switches::on("TORC_NPU");
+    let machine = u64::from_str_radix(&crate::tune::machine(), 16).unwrap_or(0);
     for conn in l.incoming() {
         let Ok(mut s) = conn else { continue };
         let _ = s.set_nodelay(true);
@@ -717,14 +811,23 @@ pub fn serve<M: Worker>(m: &mut M, port: u16) -> Result<()> {
                 } else {
                     m.clear_states();
                     m.clear_marks();
+                    // a new run starts on this machine's own settings: a main machine that sets none gets them
+                    set_own(own);
                 }
             }
             if g(0) == HELLO {
                 let (id, ctx) = (g(2) as u64 | (g(3) as u64) << 32, g(4));
                 let ok = g(1) & !RESUME == VERSION && IDENT.get().is_none_or(|&(me, _, _)| me == id);
-                let mut b = Vec::with_capacity(8);
+                let mut b = Vec::with_capacity(20);
                 b.extend((!ok as u32).to_le_bytes());
                 b.extend((m.n_ctx() as u32).to_le_bytes());
+                if ok {
+                    // protocol 11: this machine and its NPU state, so the main machine only sends the values a tune
+                    // measured with this worker
+                    for v in [machine as u32, (machine >> 32) as u32, npu as u32] {
+                        b.extend(v.to_le_bytes());
+                    }
+                }
                 let _ = s.write_all(&b).and_then(|_| s.flush());
                 if !ok {
                     eprintln!("two boxes (pipeline): the main box runs another model (or protocol {}): refused", g(1));
@@ -748,6 +851,21 @@ pub fn serve<M: Worker>(m: &mut M, port: u16) -> Result<()> {
                 b.extend(((t.elapsed().as_secs_f64() * 1e6) as u32).to_le_bytes());
                 b.extend(1u32.to_le_bytes());
                 b.extend((ok as u32 as f32).to_le_bytes());
+                if let Err(e) = s.write_all(&b).and_then(|_| s.flush()) {
+                    eprintln!("two boxes (pipeline): {e}");
+                    break;
+                }
+                continue;
+            }
+            if g(0) == SETOP {
+                // between requests, so no pool work is running while the settings change
+                let v = [g(1), g(2), g(3)];
+                set_pair(v, own);
+                eprintln!("two boxes (pipeline): settings from the main box: {}", show_pair(v));
+                let mut b = Vec::with_capacity(12);
+                b.extend(0u32.to_le_bytes());
+                b.extend(1u32.to_le_bytes());
+                b.extend(1.0f32.to_le_bytes());
                 if let Err(e) = s.write_all(&b).and_then(|_| s.flush()) {
                     eprintln!("two boxes (pipeline): {e}");
                     break;
@@ -1044,4 +1162,62 @@ pub fn page_faults() -> u64 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    /// A worker that holds no layers: enough to answer the hello and a settings request.
+    struct Stub;
+
+    impl Worker for Stub {
+        fn n_ctx(&self) -> usize {
+            4096
+        }
+        fn res_len(&self, _l0: usize, _n: usize) -> usize {
+            0
+        }
+        fn clear_states(&mut self) {}
+        fn clear_marks(&mut self) {}
+        fn worker_mark(&mut self, _op: u32, _key: u64, _l0: usize, _npos: usize) -> Result<bool> {
+            Ok(false)
+        }
+        fn head_rows(&self, _xq: kernels::Q8s, _r0: usize, _r1: usize) -> Result<Vec<f32>> {
+            Ok(Vec::new())
+        }
+        fn hc_back(
+            &mut self,
+            _tokens: &[u32],
+            _pos0: u32,
+            _l0: usize,
+            _res: Vec<f32>,
+            _want: u32,
+            _early: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+        ) -> Result<Vec<f32>> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Protocol 11 end to end over a local socket: the hello's answer names the worker's machine and NPU state, a
+    /// settings request reaches the worker (here the same process, so its guided flag is the one this test reads), and
+    /// NONE puts the worker's own value back.
+    #[test]
+    fn hello_names_the_worker_and_settings_reach_it() {
+        let _ = IDENT.set((0x1234_5678_9abc_def0, 4096, 7));
+        // this machine only, and bound before the worker starts, so the connection cannot come too early
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let a = l.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let _ = serve_on(&mut Stub, l);
+        });
+        let mut s = connect(&a, false).expect("the worker answers the hello");
+        let me = u64::from_str_radix(&crate::tune::machine(), 16).unwrap();
+        assert_eq!(worker_hw(), Some((me, false)));
+        let own = crate::moe::guided();
+        send_pair_on(&mut s, [!own as u32, NONE, NONE]).unwrap();
+        assert_eq!(crate::moe::guided(), !own);
+        send_pair_on(&mut s, [NONE; 3]).unwrap();
+        assert_eq!(crate::moe::guided(), own);
+    }
 }

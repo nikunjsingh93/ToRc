@@ -12,7 +12,9 @@
 //! block when it is better by more than the rule's own spread and by at least 2.5%, and no slower than the rule on any
 //! text. Every candidate's decoded logits must match the rule's bit for bit on the CPU - the block size changes no
 //! arithmetic there, so this catches a bug. With the NPU, each prompt must pick the same next token (see below). With
-//! two machines the split is held where it was for every run, and the saved balance is put back afterwards.
+//! two machines the split is held where it was for every run, and the saved balance is put back afterwards. With
+//! TORC_PIPE_TUNED=1 the worker runs every guided, pinning and reply-threads candidate too, and the values are kept
+//! with the worker they were measured with (pipe.rs SETOP).
 //! AUTOTUNE.md's planned checks (a quiet machine first, the heat check at the end) are not built yet.
 
 use serde_json::json;
@@ -176,6 +178,25 @@ fn main() {
         // every candidate runs at the split the server would start at
         let s = model::pipe::split(nl);
         model::switches::set("TORC_PIPE_SPLIT", &s.to_string());
+    }
+    // TORC_PIPE_TUNED=1 on two machines: the worker runs each candidate of the settings both halves read (guided,
+    // pinning, the reply's threads) with this machine, and each value is kept with the worker it was measured with, for
+    // a server with TORC_PIPE_TUNED to send it (pipe.rs SETOP, tune.rs pair_value). Both start on this machine's
+    // current values. Without it the worker keeps its own values throughout, as before
+    let pair = m.piped() && model::switches::on("TORC_PIPE_TUNED");
+    let send = |v: [u32; 3]| {
+        if pair && !model::pipe::send_pair(v).unwrap_or_else(|e| fail(e)) {
+            fail("TORC_PIPE_TUNED: no worker to tune with")
+        }
+    };
+    let both = |guided: bool, pin: bool, threads: u32| send([guided as u32, pin as u32, threads]);
+    both(model::moe::guided(), model::pool::pinned(), model::pipe::NONE);
+    let tag = pair.then(|| model::pipe::worker_hw().map(|(mc, npu)| model::tune::worker_tag(mc, npu))).flatten();
+    if pair {
+        eprintln!(
+            "torc-tune: both machines tuned together (TORC_PIPE_TUNED), worker {}",
+            tag.clone().unwrap_or_default()
+        );
     }
     let rule = model::tune::block_rule();
     // The search climbs from the rule until it starts getting slower: the rule and its two neighbours (half and double)
@@ -424,11 +445,13 @@ fn main() {
         let order = if pass % 2 == 0 { [0usize, 1] } else { [1, 0] };
         for g in order {
             model::moe::set_guided(g == 1);
+            both(g == 1, model::pool::pinned(), model::pipe::NONE);
             let (_, tps, lg) = run(b, &lens, nt);
             gs[g].push(tps);
             if g == 1 && pass == 0 {
                 let (_, _, lg0) = {
                     model::moe::set_guided(false);
+                    both(false, model::pool::pinned(), model::pipe::NONE);
                     run(b, &lens, nt)
                 };
                 g_same = lg.iter().zip(&lg0).all(|(a, c)| a.to_bits() == c.to_bits()) || npu;
@@ -442,12 +465,16 @@ fn main() {
         if g_same { "" } else { " (OUTPUT DIFFERS: not used)" },
         if use_guided { "guided" } else { "even" }
     );
-    let gentry = json!({"value": use_guided as u64, "even": gs[0], "guided": gs[1], "block": b, "threads": threads,
+    let mut gentry = json!({"value": use_guided as u64, "even": gs[0], "guided": gs[1], "block": b, "threads": threads,
         "when": when});
+    if let Some(t) = &tag {
+        gentry["worker"] = t.clone();
+    }
     if let Err(e) = model::tune::put("guided", gentry) {
         fail(format!("writing the result: {e}"));
     }
     model::moe::set_guided(use_guided);
+    both(use_guided, model::pool::pinned(), model::pipe::NONE);
     // pinning (TORC_PIN): each thread held to one CPU, or left to the OS. Which is faster depends on the machine and on
     // what else runs on it, so both are measured, three passes in alternating order: the prompts read, then 64 tokens
     // written. The other setting replaces the platform's default only when reading and writing together are faster by
@@ -466,6 +493,7 @@ fn main() {
             let order = if pass % 2 == 0 { [0usize, 1] } else { [1, 0] };
             for k in order {
                 model::pool::set_pin(pins[k]);
+                both(model::moe::guided(), pins[k], model::pipe::NONE);
                 let (_, tps, lg) = run(b, &lens, nt);
                 rs[k].push(tps);
                 if pass == 0 && k == 0 {
@@ -481,6 +509,7 @@ fn main() {
             let order = if pass % 2 == 0 { [0usize, 1] } else { [1, 0] };
             for k in order {
                 model::pool::set_pin(pins[k]);
+                both(model::moe::guided(), pins[k], model::pipe::NONE);
                 m.clear_states();
                 m.prefill_blocks(&tid[..l], b, false, &mut |_, _| {}).unwrap_or_else(|e| fail(e));
                 let mut lg = vec![0.0f32; nv];
@@ -497,6 +526,7 @@ fn main() {
         let switch = p_same && (gr * gw).sqrt() > 1.0 + margin && gr >= 1.0 - margin && gw >= 1.0 - margin;
         let pin = if switch { !pin0 } else { pin0 };
         model::pool::set_pin(pin);
+        both(model::moe::guided(), pin, model::pipe::NONE);
         let name = |p: bool| if p { "pinned" } else { "not pinned" };
         eprintln!(
             "  pinning: {} reads {r0:.1}, writes {w0:.1}; {} reads {r1:.1}, writes {w1:.1} tokens/s{}  <- {}",
@@ -505,8 +535,11 @@ fn main() {
             if p_same { "" } else { " (OUTPUT DIFFERS: not used)" },
             name(pin)
         );
-        let pentry = json!({"value": pin as u64, "default": pin0 as u64, "read": rs[0], "write": ws[0],
+        let mut pentry = json!({"value": pin as u64, "default": pin0 as u64, "read": rs[0], "write": ws[0],
             "other_read": rs[1], "other_write": ws[1], "block": b, "threads": threads, "when": when});
+        if let Some(t) = &tag {
+            pentry["worker"] = t.clone();
+        }
         if let Err(e) = model::tune::put("pin", pentry) {
             fail(format!("writing the result: {e}"));
         }
@@ -525,6 +558,7 @@ fn main() {
             let order = if pass % 2 == 0 { [0usize, 1] } else { [1, 0] };
             for k in order {
                 model::pool::force_decode_width(0);
+                both(model::moe::guided(), model::pool::pinned(), widths[k] as u32);
                 m.clear_states();
                 m.prefill_blocks(&tid[..l], b, false, &mut |_, _| {}).unwrap_or_else(|e| fail(e));
                 model::pool::force_decode_width(widths[k]);
@@ -540,6 +574,7 @@ fn main() {
             }
         }
         model::pool::force_decode_width(usize::MAX);
+        both(model::moe::guided(), model::pool::pinned(), model::pipe::NONE);
         let same = lgs[0].iter().zip(&lgs[1]).all(|(a, c)| a.to_bits() == c.to_bits());
         let (d0, d1) = (median(&ds[0]), median(&ds[1]));
         let narrow = same && d1 > d0 * (1.0 + margin);
@@ -549,8 +584,11 @@ fn main() {
             widths[0],
             if same { "" } else { " (OUTPUT DIFFERS: not used)" }
         );
-        let dentry = json!({"value": value as u64, "all": ds[0], "one_a_core": ds[1], "threads": threads,
+        let mut dentry = json!({"value": value as u64, "all": ds[0], "one_a_core": ds[1], "threads": threads,
             "cores": cores, "block": b, "when": when});
+        if let Some(t) = &tag {
+            dentry["worker"] = t.clone();
+        }
         if let Err(e) = model::tune::put("decode_threads", dentry) {
             fail(format!("writing the result: {e}"));
         }

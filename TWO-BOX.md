@@ -46,6 +46,19 @@ a time and resets between runs.
 | `block=N` (torc-run) | - | prompt block size: smaller blocks keep both machines busy |
 | `TORC_PIPE_PULL=1` | off | gen mode: after the prompt, pull the worker's layer states back and reply on this machine alone |
 | `TORC_CACHE_LAYERS=a-b` | this machine's half | the layers a machine loads ahead: its expert cache's warm set and its NPU's hot experts. By default the main machine takes 0 to S + 2 and the worker S - 2 to the end (S from `TORC_PIPE_SPLIT`, else half), so a split learned a layer or two off S is still covered; for two machines that differ, set `TORC_PIPE_SPLIT`. With `TORC_PIPE_PULL` or `TORC_PIPE_FALLBACK` the main machine loads every layer |
+| `TORC_PIPE_TUNED=1` (main) | off | tune and run the pair as one: see below |
+
+## Tuning the pair
+
+`torc-tune` runs on the main machine, with the worker up. By default it measures the pair but only changes the main
+machine's settings: the worker keeps its own (its tune file's one-machine values, or the rules), whatever the main
+machine tries. With `TORC_PIPE_TUNED=1` on the main machine, each candidate of the settings both halves read (guided,
+pinning, the reply's threads) runs on the worker too, and the values chosen are kept in the main machine's tune file
+together with the worker they were measured with (its machine and whether its NPU is on). A server started with
+`TORC_PIPE_TUNED=1` then sends the worker those values when it connects, and only if it is that same worker; any other
+worker keeps its own. The worker's prompt block is the main machine's anyway, and the split is learned as before. A
+worker goes back to its own values at every new connection. Both machines need a build of the same protocol (an older
+one is refused at the hello). The switch is off until it has been measured on every two-machine model.
 
 ## When to use which
 

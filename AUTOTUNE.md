@@ -30,7 +30,9 @@ One more value is learned by the server rather than by `torc-tune`: with the GPU
 block's attention, measured on the first long prompts and kept in the same file (GUIDE, Making it fast).
 
 Run it with the server's environment (`TORC_NPU`, and `TORC_PIPE` with the worker up for two machines): the result
-is kept per layout, one machine or two, NPU or CPU, since the best block changes with both.
+is kept per layout, one machine or two, NPU or CPU, since the best block changes with both. On two machines it runs on
+the main one; with `TORC_PIPE_TUNED=1` it tunes the worker's half together with it ([TWO-BOX.md](TWO-BOX.md), Tuning
+the pair).
 
 ## How a setting is measured
 
