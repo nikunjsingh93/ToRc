@@ -134,8 +134,8 @@ pub fn set_resident(on: bool) {
     RESIDENT.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether the loaded model reads its prompt block from the tune file (the Qwen family's Model::load says so). Gemma 4
-/// and gpt-oss keep a tune file too, for what the GPU tier learns, but read the block from TORC_BLOCK alone.
+/// Whether the loaded model reads its prompt block from the tune file: each engine's load says so (Model::load, and
+/// Inkling 2's, Gemma 4's and gpt-oss's).
 static READS_BLOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Records that the loaded model reads its prompt block from the tune file (Model::load).

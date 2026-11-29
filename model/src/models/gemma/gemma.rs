@@ -290,6 +290,9 @@ impl Gemma {
             w.file.tensors.len(),
             n_ctx,
         );
+        // the prompt block a server reads with when neither TORC_BLOCK nor the tune file chose one (tune::block): 512
+        crate::tune::set_block_rule(512);
+        crate::tune::set_reads_block();
         let mut layers = Vec::with_capacity(h.n_layer);
         for l in 0..h.n_layer as u32 {
             let group = w

@@ -413,7 +413,8 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
         no_thought,
         pl: crate::plan::planner(),
         dlog: Vec::new(),
-        block: crate::switches::num::<usize>("TORC_BLOCK").filter(|&b| b > 0).unwrap_or(512),
+        // TORC_BLOCK, else the tune file's (torc-tune), else 512 (Gemma::load)
+        block: crate::tune::block(),
         log: crate::switches::given("TORC_DRAFT_LOG"),
         kept: 0,
         timed: (0, 0.0, 0.0, 0, 0.0),

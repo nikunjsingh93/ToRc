@@ -19,8 +19,7 @@ const NAMES: [(&str, u64, u64); 5] =
 const LAYOUTS: [&str; 4] = ["one-cpu", "one-npu", "two-cpu", "two-npu"];
 
 /// The values this server runs with, wherever each came from. The block is given for the models that read it from the
-/// tune file (the Qwen family's: Gemma 4 and gpt-oss read TORC_BLOCK alone; their tune file keeps what the GPU tier
-/// learns).
+/// tune file (every engine that says so at its load: tune::set_reads_block).
 pub fn in_use() -> Value {
     let mut m = Map::new();
     if crate::tune::reads_block() {
@@ -158,7 +157,8 @@ pub fn import(p: &Value) -> Result<(String, Vec<String>), String> {
     let from = p["hardware"].as_str().unwrap_or("").to_string();
     let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let mut done = Vec::new();
-    // a model that reads its block from TORC_BLOCK alone (Gemma 4, gpt-oss) gets no tuned block written for it
+    // a model that reads its block from TORC_BLOCK alone (no engine that loads says set_reads_block) gets no tuned
+    // block written for it
     for (name, v) in vals.into_iter().filter(|&(n, _)| n != "block" || crate::tune::reads_block()) {
         let entry = json!({"value": v, "imported": true, "measured_on": from, "when": when});
         crate::tune::put_in(&lay, name, entry).map_err(|e| e.to_string())?;

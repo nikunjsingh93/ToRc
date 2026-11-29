@@ -169,7 +169,8 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
         seen: Vec::new(),
         stops,
         name,
-        block: crate::switches::num::<usize>("TORC_BLOCK").filter(|&b| b > 0).unwrap_or(512),
+        // TORC_BLOCK, else the tune file's (torc-tune), else 512 (Oss::load)
+        block: crate::tune::block(),
         kept: 0,
         timed: (0, 0.0, 0.0, 0, 0.0),
         replies: 0,

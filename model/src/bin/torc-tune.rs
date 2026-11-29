@@ -244,14 +244,65 @@ fn arch_of(path: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The engine for the file at `path`: Inkling 2's own, else the qwen engine's Model (which refuses what it can't run).
+/// Gemma 4 and gpt-oss: one machine only (neither has a two-machine pipeline), keys and values alone (a prompt read
+/// again from position 0 rewrites them, as their servers do), any block size. Gemma's experts go through the shared
+/// MoE layer (moe_tokens), which reads the guided split; gpt-oss runs each expert's products itself
+/// (apply_group_multi, split by block size alone), so guided changes nothing there.
+macro_rules! one_machine_engine {
+    ($t:ty, $guided:expr) => {
+        impl Engine for $t {
+            fn n_vocab(&self) -> format::Result<usize> {
+                <$t>::n_vocab(self)
+            }
+            fn clear(&mut self) {}
+            fn read(&mut self, tokens: &[u32], block: usize) -> format::Result<()> {
+                let mut last = vec![0.0f32; <$t>::n_vocab(self)?];
+                let mut p0 = 0;
+                while p0 < tokens.len() {
+                    let p1 = (p0 + block).min(tokens.len());
+                    self.forward(&tokens[p0..p1], p0 as u32, &mut last, false)?;
+                    p0 = p1;
+                }
+                Ok(())
+            }
+            fn decode(&mut self, token: u32, pos: u32, logits: &mut [f32]) -> format::Result<()> {
+                self.forward(&[token], pos, logits, false)
+            }
+            fn piped(&self) -> bool {
+                false
+            }
+            fn split_layers(&self) -> Option<usize> {
+                None
+            }
+            fn max_block(&self) -> usize {
+                usize::MAX
+            }
+            fn reads_guided(&self) -> bool {
+                $guided
+            }
+        }
+    };
+}
+one_machine_engine!(model::gemma::Gemma, true);
+one_machine_engine!(model::gptoss::Oss, false);
+
+/// The engine for the file at `path`: Inkling 2's, Gemma 4's or gpt-oss's own, else the qwen engine's Model (which
+/// refuses what it can't run).
 fn load(path: &str, ctx: u32) -> Box<dyn Engine> {
-    if arch_of(path) == "inkling2_loop" {
-        let m = model::models::inkling::inkling::Ink::load(path, ctx).unwrap_or_else(|e| fail(e));
-        let pipe = model::models::inkling::pipe::Pipe::from_env(&m).unwrap_or_else(|e| fail(e));
-        return Box::new(InkTune { m, pipe });
+    match arch_of(path).as_str() {
+        "inkling2_loop" => {
+            let m = model::models::inkling::inkling::Ink::load(path, ctx).unwrap_or_else(|e| fail(e));
+            let pipe = model::models::inkling::pipe::Pipe::from_env(&m).unwrap_or_else(|e| fail(e));
+            Box::new(InkTune { m, pipe })
+        }
+        // one machine only: with TORC_PIPE set the tune would be kept under a two-machine layout this model never runs
+        "gemma4" | "gpt-oss" if model::switches::given("TORC_PIPE") => {
+            fail("this model runs on one machine only: unset TORC_PIPE to tune it")
+        }
+        "gemma4" => Box::new(model::gemma::Gemma::load(path, ctx).unwrap_or_else(|e| fail(e))),
+        "gpt-oss" => Box::new(model::gptoss::Oss::load(path, ctx).unwrap_or_else(|e| fail(e))),
+        _ => Box::new(model::Model::load(path, ctx).unwrap_or_else(|e| fail(e))),
     }
-    Box::new(model::Model::load(path, ctx).unwrap_or_else(|e| fail(e)))
 }
 
 fn main() {
