@@ -26,6 +26,18 @@ neither, and the server is what uses the result (`torc-run` and `torc-chat` keep
 skips the step. On Linux the step is skipped for now and the threads stay unpinned, and on macOS, where a thread
 can't be pinned, there is nothing to measure.
 
+It tunes every model ToRc runs. A step a model's engine doesn't read is not measured, so nothing is kept that changes
+nothing:
+
+| Engine | Block rule (untuned) | Work split | Two machines |
+|---|---|---|---|
+| Qwen family, ERNIE 4.5, GLM Flash, Moonlight, LFM2 | 512 on the CPU, 256 with the NPU (more on some, see `TORC_BLOCK` in [SWITCHES.md](SWITCHES.md)), 128 on two machines | measured | yes |
+| Inkling 2 | 512 on one machine, 256 on two | not measured (its experts always use guided runs) | yes |
+| Gemma 4 | 512 | measured | no |
+| gpt-oss | 512 | not measured (its experts' work is split by block size alone) | no |
+
+With no tune file each engine reads with its rule above, as it always has, so an untuned model runs as before.
+
 One more value is learned by the server rather than by `torc-tune`: with the GPU tier on, the GPU's share of each
 block's attention, measured on the first long prompts and kept in the same file (GUIDE, Making it fast).
 
