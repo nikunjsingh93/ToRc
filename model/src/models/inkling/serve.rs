@@ -19,6 +19,7 @@ use serde_json::Value;
 /// The marks kept: the ends of the last prompts read (on two machines, each in a worker mark slot of its own).
 const MARKS: usize = 4;
 const _: () = assert!(MARKS <= crate::pipe::MARK_SLOTS);
+const LOCAL_MARKS: usize = 16;
 
 struct Engine {
     m: Ink,
@@ -37,6 +38,8 @@ struct Engine {
     name: String,
     /// the prompt is read in blocks of this many tokens (TORC_BLOCK, at most BLOCK_MAX)
     block: usize,
+    /// Keep prompt checkpoints on one machine so edits near the end can reuse an earlier block.
+    cache_checkpoints: bool,
     kept: usize,
     timed: (usize, f64, f64, usize, f64),
     replies: u64,
@@ -70,6 +73,17 @@ impl crate::chat::saved::Positional for Keep<'_> {
 }
 
 impl Engine {
+    /// Local marks only contain convolution state. Positional attention rows stay in their existing cache.
+    fn mark_local(&mut self, pos: usize) {
+        if self.marks.last().is_some_and(|mark| mark.0 == pos) {
+            return;
+        }
+        if self.marks.len() >= LOCAL_MARKS {
+            self.marks.remove(0);
+        }
+        self.marks.push((pos, self.m.conv_state(), 0));
+    }
+
     /// The model's state made the one after ids[..p] for the largest p it can be (at most `keep`, which ids and the
     /// tokens read share): where it stands, a mark, or the start. Returns p.
     fn rewind(&mut self, keep: usize) -> format::Result<usize> {
@@ -197,8 +211,8 @@ impl Serve for Engine {
         let loaded = self.saved.begin(&mut Keep { m: &mut self.m, marks: &self.marks }, &ids, keep);
         // a mark gone back to through a broken link: the whole prompt is read again from a new connection
         let (keep, mut recovered) = if loaded > keep {
-            // the marks past what the prompt and this machine share were over rows the load has written
-            self.marks.retain(|(p, _, _)| *p <= keep);
+            // The disk snapshot can replace the window rows belonging to the old marks.
+            self.marks.clear();
             (loaded, false)
         } else {
             match self.rewind(keep) {
@@ -213,7 +227,9 @@ impl Serve for Engine {
         let mut connected = progress.as_mut().is_none_or(|report| report(ids.len(), keep, keep, 0));
         let mut p0 = keep;
         while p0 < ids.len() && !recovered {
-            let p1 = (p0 + self.block).min(ids.len());
+            // Keep a mark before the last row too, so an identical request can refresh its logits.
+            let end = if self.cache_checkpoints && p0 + 1 < ids.len() { ids.len() - 1 } else { ids.len() };
+            let p1 = (p0 + self.block).min(end);
             // Only the last block needs logits.
             let ids_b = ids[p0..p1].to_vec();
             if let Err(e) = self.fwd(&ids_b, p0 as u32, if p1 == ids.len() { Some(&mut last) } else { None }) {
@@ -221,6 +237,9 @@ impl Serve for Engine {
                 recovered = true;
             }
             p0 = p1;
+            if self.cache_checkpoints && !recovered {
+                self.mark_local(p1);
+            }
             if !recovered
                 && connected
                 && let Some(report) = &mut progress
@@ -238,21 +257,18 @@ impl Serve for Engine {
         let read = ids.len() - keep;
         let prompt_s = tp.elapsed().as_secs_f64();
         self.seen = ids.clone();
-        if self.marks.len() == MARKS {
-            self.marks.remove(0);
-        }
-        // the worker keeps its half of the mark in a slot no other mark kept here uses (a mark the broken link could
-        // not take is not kept: the state itself is read again, so the reply goes on)
-        let slot = (0..MARKS).find(|k| self.marks.iter().all(|m| m.2 != *k)).unwrap_or(0);
-        let saved = match self.pipe.as_mut().map(|pp| pp.save(slot)) {
-            Some(Err(e)) => {
-                self.recover(&ids, &mut last, e)?;
-                false
+        if self.cache_checkpoints {
+            self.mark_local(ids.len());
+        } else {
+            if self.marks.len() == MARKS {
+                self.marks.remove(0);
             }
-            _ => true,
-        };
-        if saved {
-            self.marks.push((ids.len(), self.m.conv_state(), slot));
+            // The worker's half gets a slot no other retained mark uses.
+            let slot = (0..MARKS).find(|k| self.marks.iter().all(|m| m.2 != *k)).unwrap_or(0);
+            match self.pipe.as_mut().map(|pp| pp.save(slot)) {
+                Some(Err(e)) => self.recover(&ids, &mut last, e)?,
+                _ => self.marks.push((ids.len(), self.m.conv_state(), slot)),
+            }
         }
         self.saved.read(&ids);
         if !connected {
@@ -390,6 +406,7 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
         stops,
         name,
         block: crate::switches::num::<usize>("TORC_BLOCK").filter(|&b| b > 0).unwrap_or(512).min(BLOCK_MAX),
+        cache_checkpoints: false,
         pipe: None,
         kept: 0,
         timed: (0, 0.0, 0.0, 0, 0.0),
@@ -403,6 +420,7 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
             eprintln!("{}", er.0);
             std::process::exit(1)
         });
+        e.cache_checkpoints = e.pipe.is_none() && crate::switches::on("TORC_INK_CACHE_CHECKPOINTS");
         if let Some(path) = crate::switches::get("TORC_MMPROJ") {
             match (e.pipe.is_none(), e.tok.find(super::chat::IMAGE), super::vision::Tower::open(&path)) {
                 (true, Some(pad), Ok(tower)) if tower.out_dim() == e.m.h.d_model => {
