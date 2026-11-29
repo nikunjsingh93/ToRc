@@ -72,6 +72,16 @@ The server is what you'll use most:
 torc-server model.torc 8080 auto 16384
 ```
 
+### JoltDesk on this fork
+
+Use the ggml-org IQ4_NL conversion for Inkling 2 Mini. Ornith 1.5 35B can reuse its Q4_K_M `.torc` file.
+The server reads the existing vision projector GGUF when `TORC_MMPROJ` points to it.
+
+Set `TORC_PROMPT_PROGRESS=1` for the prompt counter and `TORC_THINK_BUDGETS=1` for reasoning limits.
+Set `TORC_INKLING_STREAM_CALLS=1` for Inkling or `TORC_QWEN_STREAM_CALLS=1` for Ornith to stream tool
+arguments. A request can use `reasoning_effort: "low"` or specify `thinking_budget_tokens` directly.
+See [SWITCHES.md](SWITCHES.md) for defaults.
+
 That's the model, the port, the thread count (`auto` picks every core of your fastest class) and the context length. Point any OpenAI-style client at `http://127.0.0.1:8080/v1`; `GET /health` answers `{"status":"ok"}` for a monitor, with no key needed. `GET /slots` and `GET /metrics` say what the server is doing, in llama-server's formats (Prometheus text for `/metrics`), and need the key from other machines like every other route but the status page (which has its own switches, below): `/metrics` has llama-server's prompt, reply and request counts under the same names (not its decode-call or draft counts), and `/slots` one slot, whose `n_decoded` counts the pieces of text sent so far, about one a token. Those three and the model list are answered straight away, even while a reply is being written. The server writes one reply at a time: another chat request waits its turn, in the order requests arrive in full, and `/metrics` counts it in `requests_deferred`. Set `TORC_WARM=wait` and it loads the model into RAM (or as much as fits) before it takes requests. It only listens on this machine unless you set `TORC_HOST`. If you do, set `TORC_API_KEY` as well: then other machines have to send that key (as `Authorization: Bearer <key>` or `x-api-key: <key>`, where your client asks for an API key), while this machine never needs it. The traffic isn't encrypted, so only open it on a network you trust. A web page from another site can't use it either way: the server refuses it, so a page in your browser can't run the model behind your back. Clients that aren't web pages (chat apps, agents, scripts) are not affected. Set `TORC_STATUS=1` and the server's own address in a browser shows a status page: the model, how far the prompt being read has got, and the replies that went through it. It only answers this machine unless `TORC_STATUS_NET=1`, and `TORC_STATUS_KEY=1` asks other machines for the API key: their browser shows its own login box, any user name and the key as the password. `TORC_STATUS_PORT` puts the page on a port of its own, so it can be open to your network while the API isn't. `TORC_STATUS_TEXT=1` adds the end of each request, where the question usually is, and the start of its reply, `TORC_STATUS_CLIENT=1` the address it came from; with either on, the server says when it starts who can read them.
 
 A few things it does for you:
