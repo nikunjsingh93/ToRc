@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-//! iq3xxs_grid.rs - ggml's IQ3_XXS lookup table and its sign table, unchanged (ggml/src/ggml-common.h; MIT, Copyright (c)
-//! 2023-2026 The ggml authors). The grid is 256 u32 entries of four 8-bit magnitudes each, lowest byte first; the signs
-//! map 7 bits to the 8 sign bits of a group of 8 weights (the eighth makes the parity even).
+//! iq3xxs_grid.rs - ggml's IQ3_XXS lookup table and its sign table, unchanged (ggml/src/ggml-common.h; MIT, Copyright
+//! (c) 2023-2026 The ggml authors). The grid is 256 u32 entries of four 8-bit magnitudes each, lowest byte first; the
+//! signs map 7 bits to the 8 sign bits of a group of 8 weights (the eighth makes the parity even).
 
 #[rustfmt::skip]
 pub static IQ3XXS_GRID: [u32; 256] = [

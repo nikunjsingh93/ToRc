@@ -2506,7 +2506,7 @@ pub unsafe fn iq2s_matmul(
 #[target_feature(enable = "dotprod")]
 unsafe fn iq2s_dotv<const NV: usize>(w: *const u8, x: *const BlockQ8K, nb: usize, y: *mut f32, y_stride: usize) {
     unsafe {
-        // two sign bytes spread over 16 weights: lanes 0..8 take byte 0 and lanes 8..16 byte 1, and lane l tests bit l % 8
+        // two sign bytes spread over 16 weights: lanes 0..8 take byte 0, lanes 8..16 byte 1; lane l tests bit l % 8
         const SPREAD: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1];
         const BIT: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
         let (sp, bit) = (vld1q_u8(SPREAD.as_ptr()), vld1q_u8(BIT.as_ptr()));
@@ -2820,7 +2820,8 @@ unsafe fn q2_0_rows<const R: usize>(w: *const u8, row_bytes: usize, x: *const Gr
     }
 }
 
-/// q2_0_matmul's pass for several vectors: one row (w) against NV vectors (x, nb blocks of 256 each) into y[v * y_stride].
+/// q2_0_matmul's pass for several vectors: one row (w) against NV vectors (x, nb blocks of 256 each) into
+/// y[v * y_stride].
 #[inline]
 #[target_feature(enable = "dotprod")]
 unsafe fn q2_0_dotv<const NV: usize>(w: *const u8, x: *const Groups32, nb: usize, y: *mut f32, y_stride: usize) {
@@ -2834,11 +2835,11 @@ unsafe fn q2_0_dotv<const NV: usize>(w: *const u8, x: *const Groups32, nb: usize
             });
             let dw =
                 [vld1q_f32([ds[0], ds[0], ds[1], ds[1]].as_ptr()), vld1q_f32([ds[2], ds[2], ds[3], ds[3]].as_ptr())];
-            // the levels (field - 1) of the 4 blocks, in weight order: q[j][h] holds weights 16 h .. 16 h + 15 of block j
+            // the levels (field - 1) of the 4 blocks, in weight order: q[j][h] is weights 16 h .. 16 h + 15 of block j
             let mut q = [[vdupq_n_s8(0); 4]; 4];
             for (j, qj) in q.iter_mut().enumerate() {
                 let by = vld1q_u8(wb.add(j * crate::Q2_0_BLOCK + 2));
-                // field k of byte i is weight 4 i + k: t[k] lane i. Zipping (0, 2) with (1, 3), twice, restores the order
+                // field k of byte i is weight 4 i + k: t[k] lane i. Zipping (0, 2) with (1, 3), twice, restores order
                 let t = [
                     vandq_u8(by, m3),
                     vandq_u8(vshrq_n_u8::<2>(by), m3),

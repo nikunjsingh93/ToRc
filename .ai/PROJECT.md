@@ -138,6 +138,13 @@ Run from the repository root (PowerShell; `$env:USERPROFILE\.cargo\bin` must be 
   (`manual_is_multiple_of` in kernels; collapsible-if, `map_or`, range patterns and a redundant guard in `moe.rs`,
   `repack.rs`, `weights.rs`, `gpu.rs`). None are in files the fork changed. Upstream's CI presumably uses an older
   clippy. Don't "fix" upstream files for this in the fork unless upstreaming the fix.
+- GitHub CI's Windows job runs Clippy for x64, where the NEON-only lints above do not apply; reproduce it here with
+  `cargo clippy --release --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings` (after
+  `rustup target add x86_64-pc-windows-msvc`). `cargo test --release --workspace --target x86_64-pc-windows-msvc` runs
+  the x64 tests under Windows' emulation, which is what the Linux and sanitizer jobs check. CI also fails on any
+  comment line over 120 bytes (its awk counts bytes, so non-ASCII characters count more than once).
+- `kernels/tests/parity.rs` lists the NEON-only types in `TYPES` on every target (their reference dequantisers are
+  tested everywhere); `NEON_ONLY` skips them in the kernel tests off Arm64.
 - A duplicate parameter name in one call, or a call cut off by `max_tokens` inside a parameter, can make the streamed
   arguments differ from the finished ones; the server then logs a warning and sends nothing more for that call.
 - The NPU tier fails with `cannot load ...\GenieX CLI\llama_cpp\ggml.dll (error 126)` unless Qualcomm's GenieX CLI is

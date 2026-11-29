@@ -89,7 +89,12 @@ impl DsHp {
             n_vocab: need("vocab_size_unpadded")?,
             softcap: m.arch_f32("final_logit_softcapping").unwrap_or(0.0),
         };
-        if h.swa.len() != h.n_layer || h.block < 2 || h.targets.len() < 2 || h.n_kv == 0 || h.n_head % h.n_kv != 0 {
+        if h.swa.len() != h.n_layer
+            || h.block < 2
+            || h.targets.len() < 2
+            || h.n_kv == 0
+            || !h.n_head.is_multiple_of(h.n_kv)
+        {
             return err("dspark: a shape this file cannot run");
         }
         Ok(h)
@@ -246,8 +251,9 @@ impl Dspark {
         Ok(())
     }
 
-    /// Up to `want` (at most block - 1) guesses, each at least p_min likely by the drafter's own reckoning, of the tokens after `anchor`, the token at position `pos` that the
-    /// model has picked but not yet read. Empty when the drafter has not read the token before it.
+    /// Up to `want` (at most block - 1) guesses, each at least p_min likely by the drafter's own reckoning, of the
+    /// tokens after `anchor`, the token at position `pos` that the model has picked but not yet read. Empty when the
+    /// drafter has not read the token before it.
     pub fn draft(&self, m: &Inkling, anchor: u32, pos: usize, want: usize, p_min: f32) -> Result<Vec<u32>> {
         let h = &self.h;
         let want = want.min(h.block - 1);

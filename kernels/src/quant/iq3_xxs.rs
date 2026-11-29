@@ -13,7 +13,7 @@ fn iq3xxs_aux(blk: &[u8], g: usize) -> u32 {
 }
 
 /// The integer scale of group g in an IQ3_XXS block, from its 4-bit field s (the top of its u32): 2s + 1. ggml's weight
-/// is d x (0.5 + s) x 0.5 x level, which is (d / 4) x (2s + 1) x level, so the kernels carry d / 4 as the block's scale.
+/// is d x (0.5 + s) x 0.5 x level, which is (d / 4) x (2s + 1) x level, so the kernels carry d / 4 as its scale.
 #[inline(always)]
 pub fn iq3xxs_group_scale(blk: &[u8], g: usize) -> i32 {
     1 + 2 * (iq3xxs_aux(blk, g) >> 28) as i32

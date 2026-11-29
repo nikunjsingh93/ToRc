@@ -4,8 +4,8 @@
 //! How it differs from the other models here:
 //! - Looped layers: the file holds 24 layers, and layers 6..18 (the core) run three times, so a token passes 48
 //!   layers. Each visit has its own attention cache and convolution state. Each later pass starts again from the state
-//!   before the core and reads the previous pass through "messages": the depth mix (below) of that pass's block outputs,
-//!   folded into the attention inputs and the experts' input by a small gated controller per layer.
+//!   before the core and reads the previous pass through "messages": the depth mix (below) of that pass's
+//!   block outputs, folded into the attention inputs and the experts' input by a small gated controller per layer.
 //! - Depth mixing (block attention residuals): the residual stream restarts every 6 layers. The layer's input (its
 //!   attention inputs, the experts' input and the output) is a softmax-weighted mix of the RMS-normalised earlier
 //!   streams and the current one, weighted by a learned query.
@@ -302,7 +302,7 @@ pub fn report() {
     }
 }
 
-/// The rows of a window layer's ring beyond the window: the longest block (MAX_BLOCK) plus how far back rewind() may go.
+/// The rows of a window layer's ring beyond the window: the longest block (MAX_BLOCK) plus rewind()'s reach.
 pub const MAX_BLOCK: usize = 1024;
 pub(super) const REWIND: usize = 2048;
 
@@ -447,8 +447,8 @@ pub(super) fn matvec_f32(m: &[f32], rows: usize, x: &[f32], n: usize, y: &mut [f
 
 /// The quantised products of n tokens: one vector's own kernels for a single token, the multi-vector ones otherwise
 /// (each row the same dot product either way).
-/// The products of n f32 rows x (n x cols): on the NPU for a big enough prompt block when the tier is up and holds every
-/// matrix (TORC_NPU=1), else quantised and on the CPU as prod.
+/// The products of n f32 rows x (n x cols): on the NPU for a big enough prompt block when the tier is up and holds
+/// every matrix (TORC_NPU=1), else quantised and on the CPU as prod.
 fn prod_f(jobs: &mut [(Mat, &mut [f32])], x: &[f32], n: usize) {
     if !crate::npu::apply(jobs, x, n) {
         let cols = jobs[0].0.cols;
@@ -1244,7 +1244,7 @@ impl Inkling {
                 taken[il].a = o.clone();
             }
             convolve(&mut o, &ly.a_conv, None, &mut self.conv[il].a, n, nc);
-            if ip % h.res_block == 0 {
+            if ip.is_multiple_of(h.res_block) {
                 blocks.push(norm_rows(&inp_sa));
                 x = o;
             } else {
@@ -1310,7 +1310,7 @@ impl Inkling {
                 *o = if h.softcap > 0.0 { h.softcap * (l / h.softcap).tanh() } else { l };
             }
         }
-        self.blk = capture.then(|| Blk { pos0, n, before, inputs: taken });
+        self.blk = capture.then_some(Blk { pos0, n, before, inputs: taken });
         self.pos = pos0 + n;
         self.hi = self.hi.max(self.pos);
         lap.lap(0);

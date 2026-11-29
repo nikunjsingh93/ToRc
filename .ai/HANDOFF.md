@@ -2,6 +2,14 @@
 
 ## Last Updated
 
+- 2026-11-29 (Claude Code): fixed the failing GitHub CI on `custom` (it had also failed on `main` and
+  `codex/upstream-joltdesk` at `6cc8381`, so it is older than today's commits). Windows: nine x64 Clippy lints
+  (`is_multiple_of`, `then_some`) in inkling.rs, dspark.rs and qwen/vision.rs, plus a precedence lint in parity.rs.
+  Linux and sanitizer: the IQ2_S, IQ3_XXS and Q2_0 dequantiser tests panicked off Arm64 because their types were
+  missing from `TYPES` there. Also wrapped 18 comment lines over 120 bytes that the width step would have rejected.
+  Checked here: x64 Clippy `-D warnings` clean, x64 tests (under emulation) and Arm64 tests pass, the gnullvm check
+  and the x64 GPU-feature build compile, fmt clean. The same fixes are not yet on `main` / `codex/upstream-joltdesk`.
+
 - 2026-11-29 (Claude Code): Ternary Bonsai 2.5 27B (prism-ml `Ternary-Bonsai-2.5-27B-Q2_0.gguf`, dense `qwen35`,
   every large matrix Q2_0) now runs on ToRc. Its weights are Hadamard-folded (`prism.hadamard.*` metadata, as
   llama.cpp PR 29600): new `model/src/layers/hadamard.rs` applies signs + normalised block-1024 FWHT to each folded

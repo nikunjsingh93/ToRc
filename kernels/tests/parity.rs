@@ -53,7 +53,8 @@ fn quantized(rng: &mut Rng, nv: usize, nb: usize) -> Q8 {
     xq
 }
 
-/// (ggml type, block bytes, numbers a block, offsets of its fp16 fields): the types the row kernels take.
+/// (ggml type, block bytes, numbers a block, offsets of its fp16 fields): the types the row kernels take. The types
+/// with NEON kernels only are listed everywhere, for their reference dequantisers' tests; see NEON_ONLY.
 const TYPES: &[(u32, usize, usize, &[usize])] = &[
     (2, 18, 32, &[0]),       // Q4_0
     (3, 20, 32, &[0, 2]),    // Q4_1
@@ -64,19 +65,18 @@ const TYPES: &[(u32, usize, usize, &[usize])] = &[
     (12, 144, 256, &[0, 2]), // Q4_K
     (13, 176, 256, &[0, 2]), // Q5_K
     (14, 210, 256, &[208]),  // Q6_K
-    #[cfg(target_arch = "aarch64")]
-    (18, 98, 256, &[0]), // IQ3_XXS (NEON only so far)
+    (18, 98, 256, &[0]),     // IQ3_XXS (NEON only so far)
     (20, 18, 32, &[0]),      // IQ4_NL
     (21, 110, 256, &[0]),    // IQ3_S
-    #[cfg(target_arch = "aarch64")]
-    (22, 82, 256, &[0]), // IQ2_S (NEON only so far)
+    (22, 82, 256, &[0]),     // IQ2_S (NEON only so far)
     (23, 136, 256, &[0]),    // IQ4_XS
-    #[cfg(target_arch = "aarch64")]
-    (42, 18, 64, &[0]), // Q2_0 (NEON only so far)
+    (42, 18, 64, &[0]),      // Q2_0 (NEON only so far)
     (39, 17, 32, &[]),       // MXFP4 (its scale is one E8M0 byte, set in weights)
-    #[cfg(target_arch = "aarch64")]
-    (40, 36, 64, &[]), // NVFP4 (four UE4M3 scale bytes, set in weights; NEON only so far)
+    (40, 36, 64, &[]),       // NVFP4 (four UE4M3 scale bytes, set in weights; NEON only so far)
 ];
+
+/// The types whose row kernels exist only for Arm64 (NEON): the kernel tests skip them elsewhere.
+const NEON_ONLY: [u32; 4] = [18, 22, 42, 40];
 
 fn geometry(ty: u32) -> (usize, usize, &'static [usize]) {
     let t = TYPES.iter().find(|t| t.0 == ty).unwrap();
@@ -104,7 +104,7 @@ fn weights(rng: &mut Rng, ty: u32, rows: usize, nb: usize) -> (Vec<u8>, usize) {
         if ty == 40 {
             // four UE4M3 scales over about the same range (exponent fields 1 .. 15, any mantissa)
             for s in blk.iter_mut().take(4) {
-                *s = ((1 + rng.next() % 15) << 3 | rng.next() % 8) as u8;
+                *s = (((1 + rng.next() % 15) << 3) | (rng.next() % 8)) as u8;
             }
         }
     }
@@ -218,6 +218,9 @@ fn multi_vector_consistent_and_correct() {
     }
     let mut rng = Rng(0x9e3779b97f4a7c15);
     for &(ty, ..) in TYPES {
+        if !cfg!(target_arch = "aarch64") && NEON_ONLY.contains(&ty) {
+            continue;
+        }
         for (nb, rows) in [(1usize, 7usize), (3, 64), (8, 33)] {
             let (w, rb) = weights(&mut rng, ty, rows, nb);
             for nv in [1usize, 2, 3, 4, 5, 8, 9] {
@@ -1289,8 +1292,8 @@ fn q2_0_dequant_matches_ggml_loop() {
     }
 }
 
-/// IQ3_XXS's reference dequantiser against ggml's dequantize_row_iq3_xxs as written there (moving qs pointer, the u32 of
-/// signs and scale read with memcpy, the sign table indexed per run of 8).
+/// IQ3_XXS's reference dequantiser against ggml's dequantize_row_iq3_xxs as written there (moving qs pointer, the u32
+/// of signs and scale read with memcpy, the sign table indexed per run of 8).
 #[test]
 fn iq3xxs_dequant_matches_ggml_loop() {
     let mut rng = Rng(0x7777_1234_5678_9abc);

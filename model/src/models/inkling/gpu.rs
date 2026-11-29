@@ -1,9 +1,9 @@
-//! gpu.rs - Inkling 2's attention for prompt blocks on a GPU (Vulkan, wgpu), with the `gpu` feature and TORC_GPU_ATTN=1:
-//! the first tokens of a block go to the GPU (gpu_attn.wgsl: a workgroup per 4 tokens and KV head) while the CPU does the rest (inkling.rs), and the GPU's
-//! share follows the two sides' measured speeds (TORC_GPU_SHARE fixes it). TORC_GPU picks the adapter by a piece of its
-//! name (default: the integrated GPU). Only blocks of at least 32 tokens come here; replies and draft checks stay on the
-//! CPU, whose path is unchanged. The GPU sums in another order, so its rows agree with the CPU's to rounding, not to the
-//! bit.
+//! gpu.rs - Inkling 2's attention for prompt blocks on a GPU (Vulkan, wgpu), with the `gpu` feature and
+//! TORC_GPU_ATTN=1: the first tokens of a block go to the GPU (gpu_attn.wgsl: a workgroup per 4 tokens and KV head)
+//! while the CPU does the rest (inkling.rs), and the GPU's share follows the two sides' measured speeds (TORC_GPU_SHARE
+//! fixes it). TORC_GPU picks the adapter by a piece of its name (default: the integrated GPU). Only blocks of at least
+//! 32 tokens come here; replies and draft checks stay on the CPU, whose path is unchanged. The GPU sums in another
+//! order, so its rows agree with the CPU's to rounding, not to the bit.
 //!
 //! The GPU keeps a copy of each layer's keys and values in the CPU's layout (a window layer's ring as it is, a full
 //! layer's rows grown as the context does), brought up to date before each block from the first position it has not
