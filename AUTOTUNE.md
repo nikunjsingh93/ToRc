@@ -73,7 +73,7 @@ the pair).
 
 ## When it runs
 
-`torc-tune <model>`, by hand: a few minutes for a model in RAM. Start the server again afterwards; it reads the file
+`torc-tune <model>`, by hand: from about ten minutes to most of an hour, depending on the model. Start the server again afterwards; it reads the file
 once.
 
 ## The NPU and the GPU
