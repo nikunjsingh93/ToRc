@@ -41,6 +41,8 @@ The switches are read once, when the program starts, so changing one means start
 | `TORC_INK_WAVE` | development | Inkling: `0` runs a prompt block's experts one at a time instead of as one wave (same bits) |
 | `TORC_INK_RING` | development | Inkling: `0` keeps every position in the sliding-window layers' cache; by default they keep a ring of their window plus 5,120 positions (same bits; going back to a saved mark further than that reads the prompt again). Off with `TORC_GPU_ATTN` |
 | `TORC_INK_CACHE_CHECKPOINTS` | setting | retain local Inkling prompt checkpoints so edits near the end can reuse earlier blocks (off by default) |
+| `TORC_CACHE_TAIL` | setting | one machine, Qwen format: also keep a state this many tokens before the prompt's end, so a rewritten last turn reuses it (off by default) |
+| `TORC_CACHE_TRACE` | development | Qwen format: log each cache candidate's length and matching prefix, and the source used |
 | `TORC_KV` | development | the attention cache's format: `f32`, `16` (sixteen-bit integers, a scale a row) or `8` (int8, a scale a row). Inkling (on the shared engine, fattn.rs, with its bias by distance and per-token sink): default `8` (`f32` keeps the numbers as computed, for a reference or a GPU path to match). The Qwen family: replaces its default (int8; sixteen bits for qwen4exp); not deepseek2. An f32 cache keeps attention on the CPU (the GPU tier takes 8 and 16) |
 | `TORC_GEMM_MIN`, `TORC_PACKED_MIN`, `TORC_GEMM_IQ4` | development | from how many vectors the packed matrix kernels take over; `TORC_GEMM_IQ4=0` keeps x86 IQ4_NL on the row kernels |
 | `TORC_MULTI`, `TORC_GROUPED`, `TORC_GROUPED_MAX` | development | multi-vector and grouped expert products |
