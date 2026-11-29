@@ -483,7 +483,8 @@ pub fn load(w: &crate::weights::Weights, n_layer: u32, groups: &[u32]) {
 /// NPU, when the tier is up, n is at least its min_tokens and every W_j was uploaded. Returns false, having written
 /// nothing, otherwise, and the caller then runs its CPU path.
 pub fn apply(jobs: &mut [(Mat, &mut [f32])], x: &[f32], n: usize) -> bool {
-    imp::apply(jobs, x, n)
+    // Hadamard-folded weights take transformed inputs, which these f32 rows are not (hadamard.rs)
+    !crate::hadamard::on() && imp::apply(jobs, x, n)
 }
 
 /// The NPU ids of an expert held as resident tensors (the shared expert), for a block of n tokens; None unless the tier

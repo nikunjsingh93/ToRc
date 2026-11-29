@@ -65,7 +65,7 @@ fn norm_rows(h: &Hparams, xn: &mut [f32], mut xq: Q8m, x: &[f32], wn: &[f32], n:
     if n < 2 {
         for t in 0..n {
             rms_norm(&mut xn[t * dm..(t + 1) * dm], &x[t * dm..(t + 1) * dm], wn, h.eps);
-            kops::q8k_quantize(&xn[t * dm..(t + 1) * dm], xq.sub(t * nb..(t + 1) * nb));
+            crate::hadamard::quant(&xn[t * dm..(t + 1) * dm], xq.sub(t * nb..(t + 1) * nb));
         }
         return;
     }
@@ -74,7 +74,7 @@ fn norm_rows(h: &Hparams, xn: &mut [f32], mut xq: Q8m, x: &[f32], wn: &[f32], n:
         // SAFETY: item t owns row t of xn and of xq
         let (xr, qr) = unsafe { (np.slice(t * dm, dm), qp.slice(t * nb, nb)) };
         rms_norm(xr, &x[t * dm..(t + 1) * dm], wn, h.eps);
-        kops::q8k_quantize(xr, qr);
+        crate::hadamard::quant(xr, qr);
     });
 }
 
@@ -176,6 +176,14 @@ impl Model {
         let w = Weights::load(path)?;
         say("weights");
         let h = Hparams::from_file(&w.file)?;
+        // Ternary Bonsai: weights folded with a Hadamard transform of their input (hadamard.rs)
+        // (a dense FFN's three matrices are its expert pack's, not resident tensors)
+        let mut names: Vec<String> = w.file.tensors.iter().map(|t| t.name.clone()).collect();
+        for b in w.file.blocks.iter().filter(|b| b.kind == BlockKind::DenseFfn) {
+            names.extend(["gate", "up", "down"].map(|k| format!("blk.{}.ffn_{k}.weight", b.layer)));
+        }
+        let gdn = h.ssm.as_ref().map(|s| (s.n_value_heads as usize, s.n_key_heads as usize));
+        crate::hadamard::load(&format::meta::Meta::parse(&w.file.metadata)?, &names, gdn)?;
         crate::tune::set_arch(&h.arch);
         crate::tune::set_resident(w.cache.is_none());
         // the tiled attention path is this architecture's default on ARM (fattn::set_tile_default)
@@ -234,7 +242,10 @@ impl Model {
         }
         // TORC_NPU=1 (ARM64 Windows): the dense products of big prompt blocks, and the hot experts, go on the NPU
         // (npu.rs)
-        crate::npu::load(&w, h.n_layer, &layers.iter().map(|ly| ly.moe.group).collect::<Vec<_>>());
+        // (not for Hadamard-folded weights, whose inputs the NPU's products do not transform)
+        if !crate::hadamard::on() {
+            crate::npu::load(&w, h.n_layer, &layers.iter().map(|ly| ly.moe.group).collect::<Vec<_>>());
+        }
         // lfm2moe names its final norm token_embd_norm
         let out_norm = if h.hc > 0 {
             Vec::new()
@@ -580,6 +591,7 @@ impl Model {
         }
         let mut x = vec![0.0f32; dm];
         kops::dequantize(emb.t.ty, &emb.data[token as usize * rb..(token as usize + 1) * rb], &mut x);
+        crate::hadamard::inv(&mut x);
         let half = (h.n_rot / 2) as usize;
         let (mut cs, mut sn) = (vec![0.0f32; half], vec![0.0f32; half]);
         crate::vision::rope_slot(&mut cs, &mut sn, pos, h.n_rot, h.rope_base);
@@ -603,7 +615,7 @@ impl Model {
             let ly = &mut head[l];
             let next = tail.first();
             rms_norm(&mut xn, &x, &ly.attn_norm, h.eps);
-            kops::q8k_quantize(&xn, xq.view_mut());
+            crate::hadamard::quant(&xn, xq.view_mut());
             lap(&mut p.norm, &mut t);
             match &mut ly.mixer {
                 Mixer::Rec(r, st) => {
@@ -629,7 +641,7 @@ impl Model {
                 }
             }
             rms_norm(&mut xn, &x, &ly.ffn_norm, h.eps);
-            kops::q8k_quantize(&xn, xq.view_mut());
+            crate::hadamard::quant(&xn, xq.view_mut());
             lap(&mut p.norm, &mut t);
             moe_token(&self.w, &ly.moe, &xn, xq.view(), &mut x, &mut self.scratch)?;
             lap(&mut p.moe, &mut t);
@@ -638,7 +650,7 @@ impl Model {
             }
         }
         rms_norm(&mut xn, &x, &self.out_norm, h.eps);
-        kops::q8k_quantize(&xn, xq.view_mut());
+        crate::hadamard::quant(&xn, xq.view_mut());
         let out = self.w.head()?;
         let m = Mat::of(&out);
         // the worker's layers were pulled back (it sits idle while this machine decodes): with TORC_HEAD_SPLIT, the
@@ -768,6 +780,7 @@ impl Model {
                 &emb.data[tok as usize * rb..(tok as usize + 1) * rb],
                 &mut self.px[t * dm..(t + 1) * dm],
             );
+            crate::hadamard::inv(&mut self.px[t * dm..(t + 1) * dm]);
         }
         Ok(())
     }

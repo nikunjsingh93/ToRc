@@ -2685,10 +2685,15 @@ unsafe fn iq4nl_dotv<const NV: usize>(w: *const u8, x: *const Groups32, nb: usiz
     }
 }
 
-/// Rows of Q2_0 against nv vectors (as iq4nl_matmul): each row's 2-bit fields are unpacked once per 64 weights for up
-/// to 4 vectors, and each vector's products are summed per 32 weights in integers, then scaled by the weights' fp16 d
-/// times the activations' group scale. Every vector of a row follows the same steps, so the bits do not depend on how
-/// many vectors are in the call.
+/// Rows of Q2_0 against nv vectors (as iq4nl_matmul). Field k of byte i of a 64-weight block is weight 4 i + k, so
+/// the fields are taken out with shifts alone and met by the activations deinterleaved the same way (vld4q_s8: lane i
+/// of vector k is activation 4 i + k); the 4 dots summed leave each lane 16 consecutive weights. The levels are the
+/// fields less 1: each group of 32's dot less the activations' group sum (Groups32::sums), in integers, scaled by the
+/// weights' fp16 d times the group scale. One vector goes through 2 rows at a time, so an activation block is loaded
+/// once for them (more rows a pass read more streams than a core's prefetching keeps up with). More vectors go 4 at a
+/// time through one row (q2_0_dotv), whose fields are unpacked into weight order once for all of them instead, so the
+/// activations load as they are. Every row and vector takes the same steps, so the bits
+/// depend neither on how many vectors nor on how many rows are in the call.
 ///
 /// # Safety
 /// FEAT_DotProd; y[v * y_stride + r] must be writable for v < nv and r < rows. (The sizes are asserted.)
@@ -2705,11 +2710,23 @@ pub unsafe fn q2_0_matmul(
     let nb = x.len() / nv.max(1);
     assert!(nv >= 1 && x.len() == nv * nb && row_bytes >= nb * 4 * crate::Q2_0_BLOCK && w.len() >= rows * row_bytes);
     unsafe {
+        let (wp, xp) = (w.as_ptr(), x.as_ptr());
+        if nv == 1 {
+            let mut r = 0;
+            while r + 2 <= rows {
+                q2_0_rows::<2>(wp.add(r * row_bytes), row_bytes, xp, nb, y.add(r));
+                r += 2;
+            }
+            for r in r..rows {
+                q2_0_rows::<1>(wp.add(r * row_bytes), row_bytes, xp, nb, y.add(r));
+            }
+            return;
+        }
         for r in 0..rows {
-            let wr = w.as_ptr().add(r * row_bytes);
+            let wr = wp.add(r * row_bytes);
             let mut v0 = 0;
             while v0 < nv {
-                let (xs, yr) = (x.as_ptr().add(v0 * nb), y.add(v0 * y_stride + r));
+                let (xs, yr) = (xp.add(v0 * nb), y.add(v0 * y_stride + r));
                 match nv - v0 {
                     1 => q2_0_dotv::<1>(wr, xs, nb, yr, y_stride),
                     2 => q2_0_dotv::<2>(wr, xs, nb, yr, y_stride),
@@ -2722,7 +2739,88 @@ pub unsafe fn q2_0_matmul(
     }
 }
 
-/// q2_0_matmul' pass: one row (w) against NV vectors (x, nb blocks of 256 each) into y[v * y_stride].
+/// How far ahead q2_0_rows prefetches each row's bytes.
+const Q2_0_PF: usize = 768;
+
+/// The scales of blocks 2 hf and 2 hf + 1 of a Q2_0 run of 4 (wb), one per group of 32: [d0, d0, d1, d1].
+#[inline(always)]
+unsafe fn q2_0_half_scales(wb: *const u8, hf: usize) -> float32x4_t {
+    unsafe {
+        let d = |j: usize| core::ptr::read_unaligned(wb.add((2 * hf + j) * crate::Q2_0_BLOCK) as *const u16);
+        let (a, b) = (d(0), d(1));
+        fcvtl(vld1_u16([a, a, b, b].as_ptr()))
+    }
+}
+
+/// One Q2_0 block's fields (bytes at wb + 2) against the 64 activations at x deinterleaved: lane l holds the
+/// field-weighted sum of weights 16 l .. 16 l + 15.
+#[inline(always)]
+unsafe fn q2_0_dot64(wb: *const u8, x: *const i8) -> int32x4_t {
+    unsafe {
+        let (by, m3) = (vld1q_u8(wb.add(2)), vdupq_n_u8(3));
+        let f = [
+            vandq_u8(by, m3),
+            vandq_u8(vshrq_n_u8::<2>(by), m3),
+            vandq_u8(vshrq_n_u8::<4>(by), m3),
+            vshrq_n_u8::<6>(by),
+        ]
+        .map(|v| vreinterpretq_s8_u8(v));
+        let xv = vld4q_s8(x);
+        let s = sdot(vdupq_n_s32(0), f[0], xv.0);
+        sdot(sdot(sdot(s, f[1], xv.1), f[2], xv.2), f[3], xv.3)
+    }
+}
+
+/// Half hf of an activation block's dot (blocks 2 hf, 2 hf + 1: dots s0, s1) into acc: the 4 groups' integer sums
+/// less the activations' sums, scaled by dw times the group scales.
+#[inline(always)]
+unsafe fn q2_0_finish(
+    acc: float32x4_t,
+    s0: int32x4_t,
+    s1: int32x4_t,
+    dw: float32x4_t,
+    xb: &Groups32,
+    hf: usize,
+) -> float32x4_t {
+    unsafe {
+        let sum = vsubq_s32(vpaddq_s32(s0, s1), vmovl_s16(vld1_s16(xb.sums.as_ptr().add(4 * hf))));
+        let dx = vld1q_f32(xb.d.as_ptr().add(4 * hf));
+        vfmaq_f32(acc, vmulq_f32(dw, dx), vcvtq_f32_s32(sum))
+    }
+}
+
+/// q2_0_matmul's pass for one vector: R rows (w, row_bytes apart) against x (nb blocks of 256) into y[r].
+#[inline]
+#[target_feature(enable = "dotprod")]
+unsafe fn q2_0_rows<const R: usize>(w: *const u8, row_bytes: usize, x: *const Groups32, nb: usize, y: *mut f32) {
+    unsafe {
+        let mut acc = [[vdupq_n_f32(0.0); 2]; R];
+        for b in 0..nb {
+            let xb = &*x.add(b);
+            // each row's bytes Q2_0_PF ahead into L1: with two rows a pass the hardware prefetcher alone falls behind
+            for r in 0..R {
+                let p = w.add(r * row_bytes + b * 4 * crate::Q2_0_BLOCK + Q2_0_PF);
+                for line in [p, p.wrapping_add(64)] {
+                    asm!("prfm pldl1keep, [{p}]", p = in(reg) line, options(nostack, readonly, preserves_flags));
+                }
+            }
+            for hf in 0..2 {
+                let xq = xb.qs.as_ptr().add(128 * hf);
+                for (r, ar) in acc.iter_mut().enumerate() {
+                    let wb = w.add(r * row_bytes + b * 4 * crate::Q2_0_BLOCK);
+                    let s0 = q2_0_dot64(wb.add(2 * hf * crate::Q2_0_BLOCK), xq);
+                    let s1 = q2_0_dot64(wb.add((2 * hf + 1) * crate::Q2_0_BLOCK), xq.add(64));
+                    ar[hf] = q2_0_finish(ar[hf], s0, s1, q2_0_half_scales(wb, hf), xb, hf);
+                }
+            }
+        }
+        for (r, ar) in acc.iter().enumerate() {
+            *y.add(r) = hsum4x2(ar[0], ar[1]);
+        }
+    }
+}
+
+/// q2_0_matmul's pass for several vectors: one row (w) against NV vectors (x, nb blocks of 256 each) into y[v * y_stride].
 #[inline]
 #[target_feature(enable = "dotprod")]
 unsafe fn q2_0_dotv<const NV: usize>(w: *const u8, x: *const Groups32, nb: usize, y: *mut f32, y_stride: usize) {

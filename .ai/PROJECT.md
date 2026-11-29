@@ -18,6 +18,9 @@ This fork (https://github.com/nikunjsingh93/ToRc) exists to run ToRc as a local 
 - a configurable reply limit for requests that send no `max_tokens` (`TORC_MAX_TOKENS`).
 - images in chat requests for Qwen3.6-35B-A3B (`TORC_MMPROJ`; see VISION.md).
 - Inkling 2 Mini (`inkling2`, models/inkling) and the NVFP4 quant type; see HANDOFF.md.
+- PrismML's Hadamard-folded weights (`prism.hadamard.*`, Ternary Bonsai 2.5 27B Q2_0): `layers/hadamard.rs`
+  transforms each folded matmul's quantised input; the f32 rows (`xn`) stay in the primal basis. A faster Q2_0
+  decode kernel came with it.
 
 ## Technology Stack
 
@@ -25,6 +28,12 @@ For JoltDesk's live prompt counter, `TORC_PROMPT_PROGRESS=1` adds llama.cpp-styl
 streaming chat completions for Inkling and Qwen. The completed count includes the cached prefix. The Qwen engine
 reports only the initial prompt, so resuming after a thinking cap cannot restart the counter. File metrics remain
 available independently through `TORC_METRICS`.
+
+The separate `codex/upstream-joltdesk` worktree starts from upstream v0.1.9. Its Inkling IQ4_NL build keeps
+upstream's shared attention and int8 KV cache. JoltDesk features are opt-in on that branch through
+`TORC_PROMPT_PROGRESS`, `TORC_INKLING_STREAM_CALLS`, `TORC_QWEN_STREAM_CALLS`, `TORC_MMPROJ`, and
+`TORC_THINK_BUDGETS`. An explicit `thinking_budget_tokens` supplies the request's hard reasoning cap.
+Inkling vision is single-machine and disables on-disk chat snapshots while its projector is loaded.
 
 - Language: Rust, edition 2024, Cargo workspace (`hwscan`, `format`, `kernels`, `model`). The desktop app
   (`desktop/`, Tauri + `ui/renderer/` web page) is a separate workspace and is not built or changed by this fork.
@@ -115,6 +124,13 @@ Run from the repository root (PowerShell; `$env:USERPROFILE\.cargo\bin` must be 
   (`reply_calls` has a default that ignores the callback). Only the Qwen chat format streams; GLM, LFM2, ERNIE and
   Moonlight formats do not.
 - The fork's agent instructions are appended to upstream's `AGENTS.md` (not a rewrite) to keep merges simple.
+- PrismML's Hadamard transform (`layers/hadamard.rs`) has no switch: it turns on only for a file with
+  `prism.hadamard.*` metadata, which is useless without it, so other files behave exactly as before. It is applied
+  where each folded weight's input is quantised (one global, set at load: one model per process), and load refuses a
+  file whose folded-weight list differs from the weights on the transformed paths, rather than serve wrong output.
+- Q2_0 decode (`q2_0_matmul`, one vector) runs 2 rows a pass with a 768-byte software prefetch. In cache the 4-row
+  pass was fastest, but from DRAM it read too many streams per core (82 vs ~100 GB/s); prompts (several vectors) keep
+  the unpack-once `q2_0_dotv`, because the deinterleaved-activation layout is slower there. Both give the same bits.
 
 ## Known Issues and Pitfalls
 
@@ -145,6 +161,13 @@ Run from the repository root (PowerShell; `$env:USERPROFILE\.cargo\bin` must be 
   tests that touch the pool must hold `pool::one_caller()`, or the parallel test run crashes (STATUS_STACK_BUFFER_OVERRUN).
   The experts' padded rows (1152 -> 1280) are skipped when reading gate/up (`mats_trimmed`), worth ~7% of generation.
 - PowerShell 5.1 pipes add a BOM when piping text to native commands such as `ssh`; write scripts to files instead.
+- Dense models are slow on this laptop whatever the quant: every token reads all the weights. Ternary Bonsai 2.5 27B
+  (7.5 GB read per token) wrote ~10 tok/s and read prompts at ~16 tok/s, against ~70 / ~240 for Ornith 35B-A3B. A
+  Q4 dense 27B (~16-17 GB per token) should write ~6-7 tok/s (estimate, not measured). Prefer MoE models for agents.
+- The Hadamard-folded path keeps the NPU off and is CPU only; the Bonsai MTP file, `PTQ1_0`/`PQ2_0` types and its
+  vision tower are not supported. Its prompt reading is compute-bound in the multi-vector Q2_0 kernel.
+- Benchmarks on this machine vary a lot between runs (the same build gave 6.9 and 10.9 tok/s): compare variants in
+  interleaved runs, never one run each.
 
 ## Conventions
 
@@ -155,6 +178,12 @@ Run from the repository root (PowerShell; `$env:USERPROFILE\.cargo\bin` must be 
 - Commit messages: a short summary line, then what changed and why.
 
 ## Local Setup (this machine)
+
+The active Inkling and Ornith launchers now use the upstream-based `codex/upstream-joltdesk` server at
+`target/upstream-v019/target/release/torc-server.exe`. Inkling uses `Inkling-2-Mini-IQ4_NL.torc` on 8085,
+and Ornith uses `Ornith-1.5-35B-Q4_K_M.torc` on 8084. Both are in their respective `Documents/Models`
+folders with their vision projectors. The launchers enable prompt counts, streamed tool calls and reasoning
+limits at 128K context. The older launch configuration notes below describe the custom fork's setup.
 
 - Launchers outside the repo (`%USERPROFILE%\Documents\Models\Start ToRc Qwen3.6-35B (fast).bat` on port 8081,
   `Start ToRc Qwen3.8-27B.bat` on port 8082) run `target\release\torc-server.exe` from this repo with
@@ -172,7 +201,8 @@ Run from the repository root (PowerShell; `$env:USERPROFILE\.cargo\bin` must be 
   `model/src/models/inkling/`, NVFP4 experts (this fork's Arm64 kernels, SDOT and SMMLA). The launcher turns on the
   DSpark drafter (`dspark-Inkling-2-Mini-Q8_0.torc`), vision (`mmproj-BF16.gguf`), the NPU and GPU attention. About
   22-23 tokens/s writing with drafts (17-20 without), 85-93 reading; see HANDOFF.md. Source GGUFs stay in the Hugging
-  Face cache (`unsloth/Inkling-2-Mini-GGUF`); the mmproj sits next to the model.
+  Face cache (`unsloth/Inkling-2-Mini-GGUF`, now in mainline's `inkling2_loop` layout, which ToRc reads as well as the
+  first one); the F16 mmproj sits next to the model.
 - Ornith 1.5 35B (`Start ToRc Ornith-1.5-35B.bat`, port 8084): qwen35moe like the Qwen3.6 35B, Q4_K_M converted to `Documents\Models\Ornith-1.5-35B\Ornith-1.5-35B-Q4_K_M.torc` (20 GiB, both checks pass), with its BF16 mmproj for images. Tested live: 391 correct, an invoice image read fully with the right colours; MTP drafts on by default; about 68 tokens/s writing text, 60 with an image, no long-prompt timing taken.
 - Models are converted `.torc` files, each in its own folder under `%USERPROFILE%\Documents\Models\<model name>\` together
   with its mmproj GGUF (moved there from the upstream app's `models` folder on 2026-11-19; the vision projector stays a GGUF,

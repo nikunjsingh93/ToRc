@@ -1919,6 +1919,8 @@ pub(crate) fn run_ejobs(hc: bool, gelu: bool, jobs: &[EJob], xq: Q8s, nb: usize,
             }
             // SAFETY: pair p owns blocks hoff[p]..hoff[p + 1]
             let q = unsafe { hp.slice(hoff[p], fq / QK) };
+            // Hadamard-folded ffn_down (hadamard.rs)
+            crate::hadamard::fwd(&mut h[..ff]);
             if hc { kops::q8k_quantize_gg(&h, q) } else { kops::q8k_quantize(&h, q) }
         });
     }
@@ -2382,6 +2384,8 @@ fn moe_tokens_jobs(
             }
             // SAFETY: pair p owns blocks hoff[p]..hoff[p + 1]
             let q = unsafe { hp.slice(hoff[p], fq / QK) };
+            // Hadamard-folded ffn_down (hadamard.rs)
+            crate::hadamard::fwd(&mut h[..ff]);
             if ly.hc { kops::q8k_quantize_gg(&h, q) } else { kops::q8k_quantize(&h, q) }
         });
     }
@@ -2861,6 +2865,8 @@ pub fn moe_token_with(
         }
         // SAFETY: job j owns its ffmax / QK blocks
         let q = unsafe { hp.slice(j * ffmax / QK, fq / QK) };
+        // Hadamard-folded ffn_down (hadamard.rs)
+        crate::hadamard::fwd(&mut h[..ff]);
         if ly.hc {
             kops::q8k_quantize_gg(&h, q)
         } else {

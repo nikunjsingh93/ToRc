@@ -355,15 +355,18 @@ pub fn attn_token(
     let mut out = buf("attn.out", dm);
     let (ap, qp, op, gate) =
         (SyncPtr::new(&mut att), crate::pool::Q8Ptr::new(attq.view_mut()), SyncPtr::new(&mut out), &gate);
+    // a Hadamard-folded attn_output (hadamard.rs): an item covers whole transform blocks, of `bw` weights
+    let bw = if crate::hadamard::on() { crate::hadamard::block().max(QK) } else { QK };
     crate::pool::par_stages(&[
-        (qd / QK, &|b| {
-            // SAFETY: item b owns att[b * QK..(b + 1) * QK] and attq[b]
-            let (a, y) = unsafe { (ap.slice(b * QK, QK), qp.slice(b, 1)) };
+        (qd / bw, &|b| {
+            // SAFETY: item b owns att[b * bw..(b + 1) * bw] and attq[b * bw / QK..(b + 1) * bw / QK]
+            let (a, y) = unsafe { (ap.slice(b * bw, bw), qp.slice(b * bw / QK, bw / QK)) };
             if ly.gated {
                 for (j, v) in a.iter_mut().enumerate() {
-                    *v *= sigmoid(gate[b * QK + j]);
+                    *v *= sigmoid(gate[b * bw + j]);
                 }
             }
+            crate::hadamard::fwd_part(a, qd, b * bw);
             // qwen4exp: quantised as ggml does it
             if h.hc > 0 { kops::q8k_quantize_gg(a, y) } else { kops::q8k_quantize(a, y) }
         }),
@@ -446,6 +449,9 @@ pub fn attn_block(
     if !crate::npu::apply(&mut jobs, &att, n) {
         let mut attq = crate::scratch::q8("attn.attq", n * nbq);
         let quant = if h.hc > 0 { kops::q8k_quantize_gg } else { kops::q8k_quantize };
+        if crate::hadamard::on() {
+            att.chunks_exact_mut(qd).for_each(crate::hadamard::fwd);
+        }
         for t in 0..n {
             quant(&att[t * qd..(t + 1) * qd], attq.sub_mut(t * nbq..(t + 1) * nbq));
         }

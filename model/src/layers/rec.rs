@@ -499,7 +499,10 @@ pub fn rec_token(
     // 5. ssm_out on the quantised heads (inside rec_core's sweep), added to the residual
     let (mut att, mut out) = (buf("rec.att", d_inner), buf("rec.out", dm));
     let mut attq = crate::scratch::q8("rec.attq", d_inner / QK);
-    let so = SsmOut { m: Mat::of(&w.layer(ly.l, "ssm_out.weight")?), attq: attq.view_mut(), y: &mut out };
+    let tout = w.layer(ly.l, "ssm_out.weight")?;
+    // a Hadamard-folded ssm_out (hadamard.rs) needs whole heads before any block is quantised: it runs after the sweep
+    let fold = crate::hadamard::on();
+    let so = (!fold).then(|| SsmOut { m: Mat::of(&tout), attq: attq.view_mut(), y: &mut out });
     let RecState { conv, ssm, log: lg } = st;
     if lg.active {
         // a revertible block is open (a speculative token in the two-machine pipeline's speculation, or a verify pass
@@ -523,7 +526,7 @@ pub fn rec_token(
                 &alpha,
                 &mut att,
                 1,
-                Some(so),
+                so,
                 &mut prof,
             );
         } else {
@@ -540,12 +543,17 @@ pub fn rec_token(
                 &alpha,
                 &mut att,
                 1,
-                Some(so),
+                so,
                 &mut prof,
             );
         }
     } else {
-        rec_core(h, ly, None, conv, None, ssm, &mixed, &z, &beta, &alpha, &mut att, 1, Some(so), &mut prof);
+        rec_core(h, ly, None, conv, None, ssm, &mixed, &z, &beta, &alpha, &mut att, 1, so, &mut prof);
+    }
+    if fold {
+        crate::hadamard::fwd_gdn(&mut att[..d_inner]);
+        kops::q8k_quantize(&att[..d_inner], attq.view_mut());
+        crate::moe::apply_group(&mut [(Mat::of(&tout), &mut out[..])], attq.view());
     }
     for i in 0..dm {
         x[i] += out[i];
@@ -606,6 +614,9 @@ pub fn rec_block(
     if !crate::npu::apply(&mut jobs, &att, n) {
         let mut attq = crate::scratch::q8("rec.attq", n * nbi);
         let quant = if ly.hc { kops::q8k_quantize_gg } else { kops::q8k_quantize };
+        if crate::hadamard::on() {
+            att.chunks_exact_mut(d_inner).for_each(crate::hadamard::fwd_gdn);
+        }
         for t in 0..n {
             quant(&att[t * d_inner..(t + 1) * d_inner], attq.sub_mut(t * nbi..(t + 1) * nbi));
         }
