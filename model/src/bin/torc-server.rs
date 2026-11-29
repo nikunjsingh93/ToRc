@@ -461,6 +461,12 @@ fn complete(e: &mut dyn Serve, s: &mut TcpStream, a: Api, c: api::Chat) {
                                     json!({"index": i, "function": {"arguments": &args[so_far.len()..]}})
                                 }
                                 Some(so_far) => {
+                                    // Inkling sends its original JSON bytes, whose whitespace and key order may differ.
+                                    if let Ok(value) = serde_json::from_str::<Value>(so_far)
+                                        && serde_json::from_str::<Value>(args).is_ok_and(|args| args == value)
+                                    {
+                                        continue;
+                                    }
                                     eprintln!(
                                         "torc-server: call {i}'s streamed arguments ({} bytes) are not the start of its \
                                          finished ones; the client has the streamed ones",
@@ -676,7 +682,7 @@ fn main() {
     let mut e = match arch.as_deref() {
         Some("gemma4") => model::models::gemma::serve::open(path, ctx, name),
         Some("gpt-oss") => model::models::gptoss::serve::open(path, ctx, name),
-        Some("inkling2") => model::models::inkling::serve::open(path, ctx, name),
+        Some("inkling2" | "inkling2_loop") => model::models::inkling::serve::open(path, ctx, name),
         // every other architecture is one of Model's (models/qwen), which refuses a file it can't run
         _ => model::models::qwen::serve::open(path, ctx, name),
     };
@@ -747,7 +753,7 @@ fn levels_of_file(path: &str) -> Vec<&'static str> {
         .and_then(|f| format::meta::Meta::parse(&f.metadata).ok())
         .and_then(|mm| mm.str("general.architecture").map(str::to_string));
     match arch.as_deref() {
-        Some("gpt-oss" | "inkling2") => model::api::EFFORT_LEVELS.to_vec(),
+        Some("gpt-oss" | "inkling2" | "inkling2_loop") => model::api::EFFORT_LEVELS.to_vec(),
         Some("gemma4") => Vec::new(),
         _ => model::models::qwen::serve::effort_levels_of(path),
     }

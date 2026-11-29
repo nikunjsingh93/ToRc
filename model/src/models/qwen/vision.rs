@@ -479,7 +479,7 @@ pub(crate) fn bf16(x: u16) -> f32 {
     f32::from_bits((x as u32) << 16)
 }
 
-fn f16(x: u16) -> f32 {
+pub(crate) fn f16(x: u16) -> f32 {
     let (s, e, m) = ((x >> 15) as u32, ((x >> 10) & 0x1f) as i32, (x & 0x3ff) as u32);
     let v = match e {
         0 => m as f32 * 2f32.powi(-24),

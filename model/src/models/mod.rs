@@ -15,7 +15,7 @@ pub const QWEN_ENGINE: [&str; 8] =
 
 /// Every architecture torc-server runs: the qwen engine's, Gemma 4, gpt-oss and Inkling 2 (`torc-server --archs`
 /// prints them)
-pub const ARCHS: [&str; 11] = [
+pub const ARCHS: [&str; 12] = [
     "qwen35moe",
     "qwen3next",
     "qwen35",
@@ -27,6 +27,7 @@ pub const ARCHS: [&str; 11] = [
     "gemma4",
     "gpt-oss",
     "inkling2",
+    "inkling2_loop",
 ];
 
 pub mod ernie;

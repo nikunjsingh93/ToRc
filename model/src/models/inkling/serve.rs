@@ -16,7 +16,7 @@
 //! names) closes the thinking block with <|end_message|> once it has that many tokens; the model then writes its answer
 //! block as usual.
 
-use super::chat::{Blocks, Marks, prompt};
+use super::chat::{Blocks, CallStream, Marks, prompt};
 use crate::api::Chat;
 use crate::serve::{Call, CallPiece, PromptProgress, Reply, Serve};
 use serde_json::Value;
@@ -32,15 +32,17 @@ enum Step {
 }
 
 /// The reply as it is sent: the block reader, the bytes of a character split across tokens, the counts.
-struct Out<'a> {
+struct Out<'a, 'b> {
     reader: Blocks,
     pend: Vec<u8>,
     n_out: usize,
     n_think: usize,
     emit: &'a mut dyn FnMut(bool, &str) -> bool,
+    call: Option<(&'b mut dyn FnMut(CallPiece) -> bool, CallStream)>,
+    invalid_call: bool,
 }
 
-impl Out<'_> {
+impl Out<'_, '_> {
     /// Sends token t (or ends the reply at a stop token).
     fn push(&mut self, t: u32, e: &Engine) -> Step {
         self.n_out += 1;
@@ -48,6 +50,17 @@ impl Out<'_> {
             return Step::Stop;
         }
         self.n_think += self.reader.thinking() as usize;
+        let m = &e.marks;
+        if self.reader.calling()
+            && [m.model, m.think, m.text, m.call, m.end].contains(&t)
+            && let Some((_, stream)) = &mut self.call
+        {
+            if !stream.valid(&self.reader) {
+                self.invalid_call = true;
+                return Step::Gone;
+            }
+            *stream = CallStream::default();
+        }
         if !self.reader.mark(t, &e.marks) {
             self.pend.extend(e.tok.decode(t));
             // whole UTF-8 characters only; a character split across tokens waits for the next one
@@ -60,6 +73,11 @@ impl Out<'_> {
             self.pend.drain(..cut);
             // the client has gone: the reply ends here
             if !self.reader.push(&piece, self.emit) {
+                return Step::Gone;
+            }
+            if let Some((send, stream)) = &mut self.call
+                && !stream.feed(&self.reader, *send)
+            {
                 return Step::Gone;
             }
         }
@@ -115,7 +133,7 @@ impl Serve for Engine {
         &mut self,
         c: &Chat,
         emit: &mut dyn FnMut(bool, &str) -> bool,
-        _call: &mut dyn FnMut(CallPiece) -> bool,
+        call: &mut dyn FnMut(CallPiece) -> bool,
         mut progress: Option<&mut PromptProgress<'_>>,
     ) -> format::Result<Reply> {
         let ids = self.tok.encode(&prompt(c, &self.tok), true).unwrap_or_default();
@@ -172,7 +190,10 @@ impl Serve for Engine {
         let prompt_s = tp.elapsed().as_secs_f64();
         let tg = std::time::Instant::now();
         let mut finish = "length";
-        let mut o = Out { reader: Blocks::new(), pend: Vec::new(), n_out: 0, n_think: 0, emit };
+        let call =
+            (c.stream && crate::switches::on("TORC_INKLING_STREAM_CALLS")).then_some((call, CallStream::default()));
+        let mut o =
+            Out { reader: Blocks::new(), pend: Vec::new(), n_out: 0, n_think: 0, emit, call, invalid_call: false };
         let mut sp = crate::chat::serve::sampling(c);
         // a token already picked from a checked row, to be sent next
         let mut next: Option<u32> = None;
@@ -284,6 +305,9 @@ impl Serve for Engine {
         self.kept = keep;
         self.timed = (read, prompt_s, prompt_s, n_out, tg.elapsed().as_secs_f64());
         self.replies += 1;
+        if o.invalid_call || o.call.as_ref().is_some_and(|(_, stream)| !stream.valid(&reader)) {
+            return Err(format::Error("Inkling generated an incomplete or invalid tool call".into()));
+        }
         reader.finish();
         if self.draft.is_some() {
             let (a, b) = self.drafted;

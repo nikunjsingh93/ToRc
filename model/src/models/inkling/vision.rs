@@ -14,7 +14,7 @@
 //! and k weights are laid out at load so that their adjacent pairs land there, which leaves every dot product the
 //! reference's.
 
-use crate::vision::{ImageRows, add_into, bf16, linear_16, linear_f32, register};
+use crate::vision::{ImageRows, add_into, bf16, f16, linear_16, linear_f32, register};
 use format::gguf::Gguf;
 use format::meta::Meta;
 use format::{Result, err};
@@ -48,6 +48,8 @@ pub struct Tower {
     blocks: Vec<Block>,
     mm1: Vec<u16>,
     mm2: Vec<u16>,
+    /// the matrices' type: 30 (BF16) or 1 (F16)
+    wty: u32,
 }
 
 /// GELU with erf (ggml_gelu_erf). erf by Abramowitz and Stegun 7.1.26 (error under 1.5e-7).
@@ -178,14 +180,22 @@ impl Tower {
             match t.ty {
                 0 => Ok(b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()),
                 30 => Ok(b.chunks_exact(2).map(|c| bf16(u16::from_le_bytes(c.try_into().unwrap()))).collect()),
+                1 => Ok(b.chunks_exact(2).map(|c| f16(u16::from_le_bytes(c.try_into().unwrap()))).collect()),
                 ty => err(format!("{path}: tensor {name}: type {ty}")),
             }
         };
-        // a BF16 matrix's rows (rows x cols), as u16
+        // the matrices' type, BF16 or F16 (Unsloth ships both projectors), the projector's first one telling
+        let wty = t("mm.1.weight")?.ty;
+        if wty != 30 && wty != 1 {
+            return err(format!("{path}: matrices of type {wty} (BF16 or F16 expected)"));
+        }
+        // a BF16 or F16 matrix's rows (rows x cols), as u16
         let rows16 = |name: &str, rows: usize, cols: usize| -> Result<Vec<u16>> {
             let t = t(name)?;
-            if t.ty != 30 || t.dims[0] as usize != cols || t.dims[1] as usize != rows {
-                return err(format!("{path}: tensor {name}: expected a BF16 matrix of {rows} x {cols}"));
+            if t.ty != wty || t.dims[0] as usize != cols || t.dims[1] as usize != rows {
+                return err(format!(
+                    "{path}: tensor {name}: expected a BF16 or F16 matrix of {rows} x {cols}, all one type"
+                ));
             }
             let b = &map[t.offset as usize..(t.offset + t.bytes) as usize];
             Ok(b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
@@ -253,6 +263,7 @@ impl Tower {
             blocks,
             mm1,
             mm2,
+            wty,
         })
     }
 
@@ -348,17 +359,17 @@ impl Tower {
         let mut mid = vec![0.0f32; rows * self.ffn];
         for b in &self.blocks {
             layer_norm(&x, d, &b.ln1.0, &b.ln1.1, self.eps, &mut xn);
-            linear_16(&xn, rows, d, &b.qkv.0, 30, 3 * d, &b.qkv.1, &mut qkv);
+            linear_16(&xn, rows, d, &b.qkv.0, self.wty, 3 * d, &b.qkv.1, &mut qkv);
             attention(&qkv, rows, nh, hd, &rope, &mut att);
-            linear_16(&att, rows, d, &b.out.0, 30, d, &b.out.1, &mut tmp);
+            linear_16(&att, rows, d, &b.out.0, self.wty, d, &b.out.1, &mut tmp);
             for (i, v) in tmp.iter_mut().enumerate() {
                 *v *= b.ls1[i % d];
             }
             add_into(&mut x, &tmp);
             layer_norm(&x, d, &b.ln2.0, &b.ln2.1, self.eps, &mut xn);
-            linear_16(&xn, rows, d, &b.up.0, 30, self.ffn, &b.up.1, &mut mid);
+            linear_16(&xn, rows, d, &b.up.0, self.wty, self.ffn, &b.up.1, &mut mid);
             crate::vision::par_pieces(&mut mid, 1 << 14, &|_, piece| piece.iter_mut().for_each(|v| *v = gelu_erf(*v)));
-            linear_16(&mid, rows, self.ffn, &b.down.0, 30, d, &b.down.1, &mut tmp);
+            linear_16(&mid, rows, self.ffn, &b.down.0, self.wty, d, &b.down.1, &mut tmp);
             for (i, v) in tmp.iter_mut().enumerate() {
                 *v *= b.ls2[i % d];
             }
@@ -379,10 +390,10 @@ impl Tower {
         }
         let nm = mw * mh;
         let mut h1 = vec![0.0f32; nm * md];
-        linear_16(&merged, nm, md, &self.mm1, 30, md, &vec![0.0; md], &mut h1);
+        linear_16(&merged, nm, md, &self.mm1, self.wty, md, &vec![0.0; md], &mut h1);
         crate::vision::par_pieces(&mut h1, 1 << 14, &|_, piece| piece.iter_mut().for_each(|v| *v = gelu_erf(*v)));
         let mut out = vec![0.0f32; nm * self.out_dim];
-        linear_16(&h1, nm, md, &self.mm2, 30, self.out_dim, &vec![0.0; self.out_dim], &mut out);
+        linear_16(&h1, nm, md, &self.mm2, self.wty, self.out_dim, &vec![0.0; self.out_dim], &mut out);
         Ok(ImageRows { mh, mw, dim: self.out_dim, rows: out })
     }
 

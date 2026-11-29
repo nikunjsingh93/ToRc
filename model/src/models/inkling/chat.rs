@@ -202,6 +202,84 @@ pub struct Blocks {
     pub calls: Vec<(String, String)>,
 }
 
+/// Finds the opening brace of the arguments object without mistaking a string value for a key.
+fn args_start(body: &str) -> Option<usize> {
+    let mut rest = body.trim_start().strip_prefix('{')?;
+    loop {
+        let mut key = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+        let name = key.next()?.ok()?;
+        rest = rest[key.byte_offset()..].trim_start().strip_prefix(':')?.trim_start();
+        if name == "args" {
+            return rest.starts_with('{').then(|| body.len() - rest.len());
+        }
+        let mut value = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+        value.next()?.ok()?;
+        rest = rest[value.byte_offset()..].trim_start().strip_prefix(',')?;
+    }
+}
+
+/// Streams the original argument bytes, scanning each byte once after the object starts.
+#[derive(Default)]
+pub struct CallStream {
+    start: Option<usize>,
+    end: usize,
+    depth: usize,
+    quoted: bool,
+    escaped: bool,
+}
+
+impl CallStream {
+    pub fn feed(&mut self, blocks: &Blocks, emit: &mut dyn FnMut(crate::serve::CallPiece) -> bool) -> bool {
+        use crate::serve::CallPiece;
+        if blocks.kind != Kind::Call {
+            return true;
+        }
+        let index = blocks.calls.len();
+        let body = &blocks.body;
+        if self.start.is_none() {
+            let Some(start) = args_start(body) else { return true };
+            let name = blocks.head.trim();
+            if name.is_empty() {
+                return true;
+            }
+            self.start = Some(start);
+            self.end = start + 1;
+            self.depth = 1;
+            if !emit(CallPiece::Start { index, name }) || !emit(CallPiece::Args { index, text: "{" }) {
+                return false;
+            }
+        }
+        let from = self.end;
+        while self.depth > 0 && self.end < body.len() {
+            let byte = body.as_bytes()[self.end];
+            self.end += 1;
+            if self.escaped {
+                self.escaped = false;
+            } else if self.quoted {
+                self.escaped = byte == b'\\';
+                self.quoted = byte != b'"';
+            } else {
+                match byte {
+                    b'"' => self.quoted = true,
+                    b'{' | b'[' => self.depth += 1,
+                    b'}' | b']' => self.depth -= 1,
+                    _ => {}
+                }
+            }
+        }
+        from == self.end || emit(CallPiece::Args { index, text: &body[from..self.end] })
+    }
+
+    /// Validate the wrapper before accepting a call whose argument deltas have already been sent.
+    pub fn valid(&self, blocks: &Blocks) -> bool {
+        self.start.is_none_or(|start| {
+            let raw = serde_json::from_str::<Value>(&blocks.body[start..self.end]).ok();
+            let parsed = serde_json::from_str::<Value>(&blocks.body).ok();
+            raw.as_ref().is_some_and(Value::is_object) && raw.as_ref() == parsed.as_ref().and_then(|v| v.get("args"))
+        })
+    }
+}
+
 /// The tokens that steer the reader, by id.
 #[derive(Clone, Copy)]
 pub struct Marks {
@@ -238,6 +316,10 @@ impl Blocks {
     /// Whether the reader is inside a thinking block.
     pub fn thinking(&self) -> bool {
         self.kind == Kind::Think
+    }
+
+    pub fn calling(&self) -> bool {
+        self.kind == Kind::Call
     }
 
     /// A marker token: true if it was one (the caller then sends nothing for it).
@@ -301,6 +383,39 @@ impl Blocks {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn tool_arguments_stream_before_the_call_finishes() {
+        use crate::serve::CallPiece;
+        let marks = Marks { model: 1, think: 2, text: 3, call: 4, end: 5 };
+        let mut blocks = Blocks::new();
+        let mut stream = CallStream::default();
+        blocks.mark(marks.model, &marks);
+        blocks.push("write", &mut |_, _| true);
+        blocks.mark(marks.call, &marks);
+        let mut calls = Vec::new();
+        let mut emit = |piece: CallPiece<'_>| {
+            calls.push(match piece {
+                CallPiece::Start { index: 0, name } => name.to_string(),
+                CallPiece::Args { index: 0, text } => text.to_string(),
+                _ => panic!("unexpected call index"),
+            });
+            true
+        };
+        let parts = [r#"{"name":"write","args":{"text":"here } \"#, r#"" and é","nested":[{"n":1}]}"#, "}"];
+        for part in &parts[..2] {
+            blocks.push(part, &mut |_, _| true);
+            assert!(stream.feed(&blocks, &mut emit));
+        }
+        assert!(!stream.valid(&blocks));
+        blocks.push(parts[2], &mut |_, _| true);
+        assert!(stream.feed(&blocks, &mut emit));
+        assert!(stream.valid(&blocks));
+        assert_eq!(calls[0], "write");
+        let args: Value = serde_json::from_str(&calls[1..].concat()).unwrap();
+        blocks.mark(marks.end, &marks);
+        assert_eq!(args, serde_json::from_str::<Value>(&blocks.calls[0].1).unwrap());
+    }
 
     /// The template's output for a conversation with tools, a call and its result, byte for byte (rendered by hand
     /// from the template in the GGUF).

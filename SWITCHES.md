@@ -140,6 +140,7 @@ The switches are read once, when the program starts, so changing one means start
 | `TORC_CACHE_TRACE` | diagnostic | log Qwen cache checkpoint lengths, matching token counts and the chosen checkpoint |
 | `TORC_CACHE_TAIL` | setting | keep a Qwen prompt checkpoint this many tokens before the end on one machine (default off) |
 | `TORC_PROMPT_PROGRESS` | setting | stream llama.cpp-style prompt counters for Qwen and Inkling chat completions (default off) |
+| `TORC_INKLING_STREAM_CALLS` | setting | stream Inkling tool arguments as they are generated (default off) |
 | `TORC_ROUTES`, `TORC_NPU_PROFILE_OUT` | diagnostic | write every call's expert routes; write a usage file of expert counts |
 | `TORC_PLANLOG`, `TORC_DRAFT_LOG`, `TORC_NPU_VERBOSE` | diagnostic | drafting planner and drafter logs; NPU detail |
 | `TORC_MTP_FILLHASH` | diagnostic | hash of the MTP fill, for checking it |

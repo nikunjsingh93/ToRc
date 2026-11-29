@@ -78,7 +78,7 @@ on your hardware.
 | LFM2.5-8B | `lfm2moe` | its own template's format |
 | Gemma 4 26B-A4B | `gemma4` | its own template's format |
 | gpt-oss | `gpt-oss` | its own template's format |
-| Inkling 2 Mini (this fork; DSpark drafts, vision, NPU and GPU for prompts) | `inkling2` | its own template's format |
+| Inkling 2 Mini (this fork; DSpark drafts, vision, NPU and GPU for prompts) | `inkling2`, `inkling2_loop` | its own template's format |
 
 Quant types: Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL, IQ4_XS, IQ3_S, Q3_K, Q4_K, Q5_K, Q6_K, MXFP4, and on Arm64 (this fork) IQ3_XXS, IQ2_S, Q2_0, NVFP4.
 

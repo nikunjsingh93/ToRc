@@ -1,4 +1,5 @@
-//! inkling.rs - Inkling 2 (general.architecture inkling2: Inkling 2 Mini), after llama.cpp's src/models/inkling2.cpp.
+//! inkling.rs - Inkling 2 (general.architecture inkling2, or mainline llama.cpp's inkling2_loop layout of the same
+//! weights: Inkling 2 Mini), after llama.cpp's src/models/inkling2.cpp and inkling2-loop.cpp.
 //!
 //! How it differs from the other models here:
 //! - Looped layers: the file holds 24 layers, and layers 6..18 (the core) run three times, so a token passes 48
@@ -86,12 +87,15 @@ impl InkHp {
     pub fn from_meta(metadata: &[u8]) -> Result<InkHp> {
         let m = Meta::parse(metadata)?;
         let arch = m.str("general.architecture").unwrap_or("");
-        if arch != "inkling2" {
+        // two layouts of the same weights: Unsloth's first (inkling2: one block of metadata per layer visit) and
+        // mainline llama.cpp's (inkling2_loop: per file layer, with loop.count / start / end)
+        let looped = arch == "inkling2_loop";
+        if arch != "inkling2" && !looped {
             return err(format!("not an inkling2 file ({arch})"));
         }
         let need = |k: &str| first_u32(&m, k).ok_or_else(|| format::Error(format!("missing inkling2.{k}")));
         let needf = |k: &str| m.arch_f32(k).ok_or_else(|| format::Error(format!("missing inkling2.{k}")));
-        let swa: Vec<bool> = match m.get("inkling2.attention.sliding_window_pattern") {
+        let swa: Vec<bool> = match m.get(&m.arch_key("attention.sliding_window_pattern")) {
             Some(Value::Array(_, v)) => v
                 .iter()
                 .map(|x| match x {
@@ -102,13 +106,35 @@ impl InkHp {
                 .collect(),
             _ => return err("missing inkling2.attention.sliding_window_pattern"),
         };
-        let n_layer = need("block_count")?;
-        let n_pass = first_u32(&m, "num_loops").unwrap_or(1).max(1);
-        let (loop_start, loop_end) =
-            if n_pass > 1 { (need("loop.core_start")?, need("loop.core_end")?) } else { (0, 0) };
+        let (n_layer, n_phys, n_pass, loop_start, loop_end, swa) = if looped {
+            let n_phys = need("block_count")?;
+            let n_pass = first_u32(&m, "loop.count").unwrap_or(1).max(1);
+            let (a, b) = if n_pass > 1 { (need("loop.start")?, need("loop.end")?) } else { (0, 0) };
+            let core = b - a;
+            let n_layer = n_phys + (n_pass - 1) * core;
+            if swa.len() != n_phys || b > n_phys {
+                return err("inkling2_loop: the window pattern or the loop does not fit the layers");
+            }
+            // the pattern per layer visit: a visit of the core takes its file layer's
+            let phys = |il: usize| {
+                if n_pass < 2 || il < a {
+                    il
+                } else if il < a + n_pass * core {
+                    a + (il - a) % core
+                } else {
+                    il - (n_pass - 1) * core
+                }
+            };
+            (n_layer, n_phys, n_pass, a, b, (0..n_layer).map(|il| swa[phys(il)]).collect())
+        } else {
+            let n_layer = need("block_count")?;
+            let n_pass = first_u32(&m, "num_loops").unwrap_or(1).max(1);
+            let (a, b) = if n_pass > 1 { (need("loop.core_start")?, need("loop.core_end")?) } else { (0, 0) };
+            (n_layer, n_layer - (n_pass - 1) * (b - a), n_pass, a, b, swa)
+        };
         let h = InkHp {
             n_layer,
-            n_phys: n_layer - (n_pass - 1) * (loop_end - loop_start),
+            n_phys,
             d: need("embedding_length")?,
             n_head: need("attention.head_count")?,
             n_kv: need("attention.head_count_kv")?,
@@ -209,6 +235,8 @@ struct PLayer {
     ffn_norm: Vec<f32>,
     moe: MoeLayer,
     ctl: Option<[Ctl; 4]>,
+    /// a core layer's message queries for the later passes, q, k, v and ffn (4 x d)
+    msg: Vec<f32>,
 }
 
 /// A pass layer's attention cache: keys and values (f32) for each KV head, `cap` rows a head. A window layer's rows
@@ -287,8 +315,6 @@ pub struct Inkling {
     tok_norm: Vec<f32>,
     out_norm: Vec<f32>,
     out_res: Vec<f32>,
-    loop_res: Vec<f32>,
-    loop_kv_res: Vec<f32>,
     pub n_ctx: u32,
     /// the next position, and the highest position ever written (the rings' validity)
     pos: usize,
@@ -553,10 +579,21 @@ impl Inkling {
     pub fn load(path: &str, n_ctx: u32) -> Result<Inkling> {
         let w = Weights::load(path)?;
         let h = InkHp::from_meta(&w.file.metadata)?;
-        let f = |l: usize, s: &str| -> Result<Vec<f32>> { w.layer(l as u32, s)?.f32s() };
+        // The ggml-org IQ4_NL release also stores some projections used as floats here in Q8_0.
+        let floats = |t: crate::weights::TensorRef<'_>| {
+            if t.t.ty == 8 {
+                let (cols, rows) = t.shape();
+                let mut out = vec![0.0; cols * rows];
+                kops::dequantize(t.t.ty, t.data, &mut out);
+                Ok(out)
+            } else {
+                t.f32s()
+            }
+        };
+        let f = |l: usize, s: &str| -> Result<Vec<f32>> { floats(w.layer(l as u32, s)?) };
         let opt = |l: usize, s: &str| -> Result<Option<Vec<f32>>> {
             match w.tensor(&format!("blk.{l}.{s}")) {
-                Some(t) => Ok(Some(t.f32s()?)),
+                Some(t) => Ok(Some(floats(t)?)),
                 None => Ok(None),
             }
         };
@@ -589,15 +626,21 @@ impl Inkling {
             } else {
                 vec![f(l, "attn_q_inp_norm.weight")?, f(l, "attn_k_inp_norm.weight")?, f(l, "attn_v_inp_norm.weight")?]
             };
+            // the q, k, v and ffn controllers: mainline's names (loop_q_ctrl_down), else the first layout's
+            // (loop_attn_down, with attn for q and mlp for ffn)
             let ctl = if h.in_core(l) {
-                let m = |s: &str| -> Result<Ctl> {
-                    Ok(Ctl {
-                        down: f(l, &format!("loop_{s}_down.weight"))?,
-                        gain: f(l, &format!("loop_{s}_gain.weight"))?,
-                        forget: f(l, &format!("loop_{s}_forget.weight"))?,
-                    })
+                let looped = w.tensor(&format!("blk.{l}.loop_q_ctrl_down.weight")).is_some();
+                let m = |new: &str, old: &str| -> Result<Ctl> {
+                    let name = |part: &str| {
+                        if looped {
+                            format!("loop_{new}_ctrl_{part}.weight")
+                        } else {
+                            format!("loop_{old}_{part}.weight")
+                        }
+                    };
+                    Ok(Ctl { down: f(l, &name("down"))?, gain: f(l, &name("gain"))?, forget: f(l, &name("forget"))? })
                 };
-                Some([m("attn")?, m("k")?, m("v")?, m("mlp")?])
+                Some([m("q", "attn")?, m("k", "k")?, m("v", "v")?, m("ffn", "mlp")?])
             } else {
                 None
             };
@@ -618,6 +661,7 @@ impl Inkling {
                 ffn_norm: f(l, "ffn_norm.weight")?,
                 moe,
                 ctl,
+                msg: Vec::new(),
             });
             if !swa && (layers[l].k_dyn.is_empty() || layers[l].v_dyn.is_empty()) {
                 return err(format!("layer {l}: a full-attention layer without its dynamic convolution taps"));
@@ -644,18 +688,34 @@ impl Inkling {
         crate::npu::load(&w, h.n_phys as u32, &[]);
         let ff_max = (0..h.n_phys).map(|l| w.layer_experts(layers[l].moe.group).width as usize).max().unwrap_or(QK);
         let scratch = Scratch::new(h.n_expert, h.d, ff_max);
-        let g = |s: &str| -> Result<Vec<f32>> { w.need(s)?.f32s() };
-        let (loop_res, loop_kv_res) = if h.n_pass > 1 {
-            (g("loop_res_query.weight")?, g("loop_kv_res_query.weight")?)
-        } else {
-            (Vec::new(), Vec::new())
-        };
+        let g = |s: &str| -> Result<Vec<f32>> { floats(w.need(s)?) };
+        // each core layer's message queries: mainline's loop_msg_query (q, k, v, ffn), or, in the first layout, rows
+        // [res 2i, kv 2i, kv 2i + 1, res 2i + 1] of the two shared tables (llama.cpp's legacy_query)
+        if h.n_pass > 1 {
+            let d = h.d;
+            let shared = match (w.tensor("loop_res_query.weight"), w.tensor("loop_kv_res_query.weight")) {
+                (Some(a), Some(b)) => Some((a.f32s()?, b.f32s()?)),
+                _ => None,
+            };
+            for ip in h.loop_start..h.loop_end {
+                let msg = match &shared {
+                    Some((res, kv)) => {
+                        let i = ip - h.loop_start;
+                        let row = |t: &[f32], r: usize| t[r * d..(r + 1) * d].to_vec();
+                        [row(res, 2 * i), row(kv, 2 * i), row(kv, 2 * i + 1), row(res, 2 * i + 1)].concat()
+                    }
+                    None => w.layer(ip as u32, "loop_msg_query.weight")?.f32s()?,
+                };
+                if msg.len() != 4 * d {
+                    return err(format!("layer {ip}: loop message queries of {} values", msg.len()));
+                }
+                layers[ip].msg = msg;
+            }
+        }
         Ok(Inkling {
             tok_norm: g("token_embd_norm.weight")?,
             out_norm: g("output_norm.weight")?,
             out_res: g("output_res_query.weight")?,
-            loop_res,
-            loop_kv_res,
             h,
             w,
             layers,
@@ -871,15 +931,12 @@ impl Inkling {
                     }
                 }
                 if pass > 0 {
-                    let row = 2 * (ip - h.loop_start);
-                    let qa = &self.loop_res[row * d..(row + 2) * d];
-                    let qk = &self.loop_kv_res[row * d..(row + 2) * d];
-                    let ma = mix(&bank, &bank_last, qa, d, n, 1e-6);
-                    let mk = mix(&bank, &bank_last, qk, d, n, 1e-6);
-                    let part = |m: &[f32], j: usize| -> Vec<f32> {
-                        (0..n).flat_map(|t| m[(t * 2 + j) * d..(t * 2 + j + 1) * d].iter().copied()).collect()
+                    // the messages: the previous pass's bank mixed by the layer's four queries (q, k, v, ffn)
+                    let mm = mix(&bank, &bank_last, &self.layers[ip].msg, d, n, 1e-6);
+                    let part = |j: usize| -> Vec<f32> {
+                        (0..n).flat_map(|t| mm[(t * 4 + j) * d..(t * 4 + j + 1) * d].iter().copied()).collect()
                     };
-                    msgs = [Some(part(&ma, 0)), Some(part(&mk, 0)), Some(part(&mk, 1)), Some(part(&ma, 1))];
+                    msgs = [Some(part(0)), Some(part(1)), Some(part(2)), Some(part(3))];
                 }
             }
             let _ = core;
