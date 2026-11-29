@@ -44,7 +44,7 @@ fn dot4x4(a: [&[f32]; 4], b: [&[f32]; 4], len: usize) -> [[f32; 4]; 4] {
         core::array::from_fn(|r| core::array::from_fn(|c| vaddvq_f32(acc[r][c])))
     }
     #[cfg(not(target_arch = "aarch64"))]
-    core::array::from_fn(|r| core::array::from_fn(|c| kops::dot_f32(&a[r][..len], &b[c][..len])))
+    core::array::from_fn(|r| core::array::from_fn(|c| kernels::ops::dot_f32(&a[r][..len], &b[c][..len])))
 }
 
 struct Block {

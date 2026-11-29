@@ -654,7 +654,8 @@ impl Serve for Noted<'_> {
                 if !t.is_empty() {
                     state().decoded += 1;
                     if model::status::note_token() {
-                        // the first token of a reply: the prompt is read, and the interval that matters from here is the
+                        // the first token of a reply: the prompt is read, and the interval that matters from here is
+                        // the
                         // writing of the answer
                         model::status::read_end();
                     }

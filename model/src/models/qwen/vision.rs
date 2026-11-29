@@ -3,7 +3,8 @@
 //! bookkeeping the language model needs to read the resulting rows.
 //!
 //! An image becomes `mh * mw` rows of the language model's width. They enter the prompt as ids with the top bit set
-//! (`ROW_BIT`): the prefix names the image (a hash of its bytes), the low 12 bits the row. Prompt reuse compares ids, so
+//! (`ROW_BIT`): the prefix names the image (a hash of its bytes), the low 12 bits the row. Prompt reuse compares ids,
+//! so
 //! two different images never look alike, and the same image looks the same in the next turn. The forward pass swaps
 //! such an id for its row (`copy_row`); everything else about the sequence is as for text.
 //!
@@ -259,7 +260,7 @@ impl Mmproj {
         let size = need("clip.vision.image_size")? as usize;
         let merge = need("clip.vision.spatial_merge_size")? as usize;
         let out_dim = need("clip.vision.projection_dim")? as usize;
-        if merge != 2 || dim % heads != 0 || (dim / heads) % 2 != 0 || size % patch != 0 {
+        if merge != 2 || !dim.is_multiple_of(heads) || !(dim / heads).is_multiple_of(2) || !size.is_multiple_of(patch) {
             return err(format!("{path}: unexpected vision geometry"));
         }
         let file = std::fs::File::open(path).map_err(|e| format::Error(format!("{path}: {e}")))?;
@@ -349,7 +350,7 @@ impl Mmproj {
     pub fn encode(&self, patches: &[f32], gh: usize, gw: usize) -> Result<ImageRows> {
         let (d, n) = (self.dim, gh * gw);
         let k = 3 * self.patch * self.patch;
-        if gh % self.merge != 0 || gw % self.merge != 0 || patches.len() != n * k {
+        if !gh.is_multiple_of(self.merge) || !gw.is_multiple_of(self.merge) || patches.len() != n * k {
             return err("vision: bad patch grid");
         }
         // the patch embedding and the interpolated position table
@@ -560,7 +561,7 @@ fn gemm(
     out: &mut [f32],
     fetch: &(dyn Fn(usize, usize, &mut [f32]) + Sync),
 ) {
-    assert!(k % 4 == 0 && m % 4 == 0 && x.len() == n * k && out.len() == n * m);
+    assert!(k.is_multiple_of(4) && m.is_multiple_of(4) && x.len() == n * k && out.len() == n * m);
     let op = crate::pool::SyncPtr::new(out);
     let (nr, nt) = (m.div_ceil(RB), n.div_ceil(TB));
     crate::pool::par_for(nr * nt, &|task| {
@@ -599,7 +600,7 @@ fn gemm(
 fn tile(xs: &[&[f32]; 4], ws: &[&[f32]; 4]) -> [[f32; 4]; 4] {
     use std::arch::aarch64::*;
     let k = xs[0].len();
-    assert!(k % 4 == 0 && xs.iter().all(|c| c.len() == k) && ws.iter().all(|c| c.len() == k));
+    assert!(k.is_multiple_of(4) && xs.iter().all(|c| c.len() == k) && ws.iter().all(|c| c.len() == k));
     // SAFETY: every load is at an index below k, which is the length of each slice
     unsafe {
         let mut acc = [[vdupq_n_f32(0.0); 4]; 4];
@@ -650,7 +651,8 @@ fn tile(xs: &[&[f32]; 4], ws: &[&[f32]; 4]) -> [[f32; 4]; 4] {
     std::array::from_fn(|t| std::array::from_fn(|r| (acc[t][r][0] + acc[t][r][1]) + (acc[t][r][2] + acc[t][r][3])))
 }
 
-/// Full attention over all n patches, per head, from the fused qkv rows (q, k, v each nh * hd wide). q and k are rotated
+/// Full attention over all n patches, per head, from the fused qkv rows (q, k, v each nh * hd wide). q and k are
+/// rotated
 /// first (pairs i, i + hd / 2, with each patch's table).
 pub(crate) fn attention(qkv: &[f32], n: usize, nh: usize, hd: usize, rope: &[(Vec<f32>, Vec<f32>)], out: &mut [f32]) {
     let d = nh * hd;
