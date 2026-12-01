@@ -183,7 +183,8 @@ struct InkTune {
 
 impl InkTune {
     /// One block, with the last row's logits into `logits` when given. A piped block without them does not wait for the
-    /// worker; the next block with logits reads its reply first (Pipe::forward), so nothing is left on the link after it.
+    /// worker; the next block with logits reads its reply first (Pipe::forward), so nothing is left on the link after
+    /// it.
     fn fwd(&mut self, tokens: &[u32], pos: u32, logits: Option<&mut [f32]>) -> format::Result<()> {
         match (self.pipe.as_mut(), logits) {
             (Some(p), l) => p.forward(&mut self.m, tokens, pos, l),
@@ -619,8 +620,8 @@ fn main() {
         Err(e) => fail(format!("writing the result: {e}")),
     }
     // the MoE work split at the chosen block: even (the default) or guided, three passes in alternating order; guided
-    // is kept only when it is faster by more than the margin. The split changes no arithmetic, so the logits must match.
-    // Not measured where the engine doesn't read it (Inkling), so nothing is kept that changes nothing
+    // is kept only when it is faster by more than the margin. The split changes no arithmetic, so the logits must
+    // match. Not measured where the engine doesn't read it (Inkling), so nothing is kept that changes nothing
     let b = value;
     if reads_guided {
         eprintln!("  work split at block {b}: measuring even and guided, three passes ({})", at());
