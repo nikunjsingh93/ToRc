@@ -28,8 +28,8 @@ Inkling is tuned on this machine: threads are left unpinned.
 - Measured on a real server, A B B A, 700 random words (about 1.8k prompt tokens), 128 reply tokens, fresh server per run:
   prompt read 13.6 s pinned to 11.0 s tuned (about 20% faster); writing about 20 to about 22.5 tok/s (about 12%; one
   tuned run dipped to 15.1 tok/s, treated as noise). The tune's own short test said reading +20%, writing +18%.
-- Deleted the `custom` branch locally and on `origin` at the user's request. Its last commit survives only as the local
-  tag `custom-final` (48cab03), not pushed. The `.ai` docs that lived only there were restored, and the old PROJECT and
+- Deleted the `custom` branch locally and on `origin` at the user's request. Its last commit survives as the tag
+  `custom-final` (48cab03), pushed to origin on 2026-12-02. The `.ai` docs that lived only there were restored, and the old PROJECT and
   HANDOFF moved to `.ai/archive/`.
 - Rewrote `AGENTS.md`'s fork section, `.ai/PROJECT.md` and this file for the current branch.
 
@@ -54,7 +54,7 @@ None open. Nothing unfinished in the tree.
   exited and saved the block and pinning results. Not investigated (the reply-threads step may be skipped by design).
 - Not taken from v0.1.10 and still missing: Qwen vision (this branch has its own), Ling 3.0, Inkling's GPU shared int8
   cache (f638763 and e0ab6ef; they only matter with the GPU attention tier), and the two-machine tuning UI text.
-- The Bonsai Hadamard / Q2_0 work and the fork's own Inkling code exist only in the local tag `custom-final`.
+- The Bonsai Hadamard / Q2_0 work and the fork's own Inkling code exist only in the tag `custom-final` (on origin).
 
 ## Verification
 
@@ -69,8 +69,7 @@ None open. Nothing unfinished in the tree.
 1. Restart the one-port router so Inkling loads the new build, and use it in JoltDesk for a real chat.
 2. Run `torc-tune` on `Ornith-1.5-35B-Q4_K_M.torc` (keep the machine idle) and compare pinned and unpinned with
    `TORC_PIN=1`, as done for Inkling.
-3. Decide whether to push the `custom-final` tag (`git push origin custom-final`) so the Bonsai and fork-Inkling work has
-   a copy on GitHub. Nothing else holds it now.
+3. The `custom-final` tag is on GitHub; check it out to recover Bonsai, NVFP4, idle unload or the fork's Inkling code.
 4. If more of v0.1.10 is wanted (Qwen vision, Ling 3.0), reconcile the two vision implementations first; the conflicting
    files are listed in `.ai/PROJECT.md` under Pitfalls.
 
