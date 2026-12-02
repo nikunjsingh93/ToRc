@@ -1,5 +1,7 @@
 # Native vision for Qwen3.6-35B-A3B in ToRc - research notes
 
+> Written on the deleted `custom` branch. `codex/upstream-joltdesk` has its own vision code; verify against the source.
+
 Status: implemented and merged into `custom` (switch `TORC_MMPROJ`, off by default), working end to end on the Q4_0 35B.
 For the code map, the later speed work (encode 16.4 s to 4.7 s) and what is still open, see HANDOFF.md and PROJECT.md. Early result:
 the 800 x 300 test image below is read correctly (every text, colours, button), a second turn reuses the kept prompt

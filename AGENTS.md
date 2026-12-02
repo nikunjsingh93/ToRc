@@ -171,16 +171,19 @@ Everything above is upstream's guide for agents helping a user run ToRc, kept as
 for agents (Codex, Claude Code, OpenCode, Pi Agent and others) working on this fork's code. It is the fork's own
 addition: keep it at the end of the file so merges from upstream stay simple.
 
+The working branch is `codex/upstream-joltdesk`, checked out in the worktree `target/upstream-v019/` (run git and cargo
+from there). The fork's `main` on GitHub is kept equal to it. The old `custom` branch no longer exists.
+
 ## Starting a session
 
 Before making changes:
 
-1. Read [.ai/PROJECT.md](.ai/PROJECT.md) for the fork's architecture, decisions and pitfalls.
-2. Read [.ai/HANDOFF.md](.ai/HANDOFF.md) for recent work, open issues and the next steps. Topic notes such as
-   [.ai/VISION.md](.ai/VISION.md) (the vision feature: verified facts, formulas, the plan it followed)
-   hold topic notes; read the one your task concerns.
-3. Check `git status`, `git log --oneline -10` and the branch (`custom` holds the fork's changes, `main` mirrors
-   upstream), and inspect the relevant source files, to confirm the documented state is still accurate.
+1. Read [.ai/PROJECT.md](.ai/PROJECT.md) for the architecture, decisions and pitfalls.
+2. Read [.ai/HANDOFF.md](.ai/HANDOFF.md) for recent work, open issues and the next steps. Older notes are in
+   [.ai/archive/](.ai/archive/) and [.ai/VISION.md](.ai/VISION.md) (the old `custom` branch's vision work); read them only
+   for background.
+3. Check `git status`, `git log --oneline -10` and the branch, and inspect the relevant source, to confirm the
+   documented state is still accurate.
 4. Continue from the latest confirmed state instead of starting over.
 
 ## During development
@@ -188,11 +191,12 @@ Before making changes:
 - Follow upstream's rules in [CONTRIBUTING.md](CONTRIBUTING.md): new behaviour off by default behind a `TORC_*` switch
   listed in [SWITCHES.md](SWITCHES.md), switches read only through `kernels/src/switches.rs`, comments that say what
   the code does and why (no dates or benchmark numbers in comments), lines within 120 columns.
-- Follow existing patterns; prefer small changes to existing code over rewrites. Keep the fork's diff against upstream
-  small, so upstream releases can be merged in.
-- Preserve unrelated user changes. Never commit secrets (API keys, passwords) or private machine details.
-- Record important technical decisions, discoveries and failed approaches in `.ai/PROJECT.md`.
+- Follow existing patterns; prefer changes to existing code over rewrites. Keep the diff against upstream small so
+  upstream releases can be brought in (cherry-pick when a full merge conflicts).
+- Preserve unrelated user changes. Never commit secrets (API keys, passwords) or private details.
+- Record important decisions, discoveries and failed approaches in `.ai/PROJECT.md`.
 - If the docs and the code disagree, the code and the tests are the source of truth: fix the docs.
+- Benchmarks on this machine are noisy: compare in interleaved runs (A B B A).
 
 ## Ending a session
 
