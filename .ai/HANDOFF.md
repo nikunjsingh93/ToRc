@@ -31,6 +31,7 @@ Inkling is tuned on this machine: threads are left unpinned.
 - Deleted the `custom` branch locally and on `origin` at the user's request. Its last commit survives as the tag
   `custom-final` (48cab03), pushed to origin on 2026-12-02. The `.ai` docs that lived only there were restored, and the old PROJECT and
   HANDOFF moved to `.ai/archive/`.
+- Researched Millie 2 (arXiv 2611.41874, Qwen3.8-Flash-Next on an iPhone at 14 tok/s): notes in `.ai/FLASH-NEXT-MILLIE.md`. Nothing built or downloaded; the user does not want a smaller Flash Next quant.
 - Rewrote `AGENTS.md`'s fork section, `.ai/PROJECT.md` and this file for the current branch.
 
 ## Files Changed
