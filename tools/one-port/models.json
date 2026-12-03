@@ -1,0 +1,30 @@
+{
+  "port": 8080,
+  "host": "127.0.0.1",
+  "default": "ornith-1.5-35b",
+  "idle_unload_minutes": 10,
+  "ready_timeout_seconds": 600,
+  "models": [
+    {
+      "name": "ornith-1.5-35b",
+      "aliases": [
+        "ornith",
+        "ornith-1.5-35b-torc"
+      ],
+      "backend_model": "ornith-1.5-35b-torc",
+      "port": 8084,
+      "cmd": "\"%USERPROFILE%\\Documents\\Models\\Ornith-1.5-35B\\Start ToRc Ornith-1.5-35B.bat\""
+    },
+    {
+      "name": "inkling-2-mini",
+      "aliases": [
+        "inkling",
+        "inkling-2-mini-torc"
+      ],
+      "backend_model": "inkling-2-mini-torc",
+      "port": 8085,
+      "cmd": "\"%USERPROFILE%\\Documents\\Models\\Inkling-2-Mini\\Start ToRc Inkling-2-Mini.bat\""
+    }
+  ],
+  "default_max_tokens": 131072
+}

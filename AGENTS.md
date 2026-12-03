@@ -182,6 +182,7 @@ Before making changes:
 2. Read [.ai/HANDOFF.md](.ai/HANDOFF.md) for recent work, open issues and the next steps. Older notes are in
    [.ai/archive/](.ai/archive/) and [.ai/VISION.md](.ai/VISION.md) (the old `custom` branch's vision work); read them only
    for background.
+   For the model router JoltDesk uses, and setting up a new PC, read [.ai/ROUTER.md](.ai/ROUTER.md).
 3. Check `git status`, `git log --oneline -10` and the branch, and inspect the relevant source, to confirm the
    documented state is still accurate.
 4. Continue from the latest confirmed state instead of starting over.

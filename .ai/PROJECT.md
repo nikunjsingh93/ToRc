@@ -44,6 +44,11 @@ the new UI text for two-machine tuning.
   start. An environment variable always wins over a tuned value.
 - Switches are read only through `kernels/src/switches.rs`; `model/tests/switches.rs` fails if SWITCHES.md and code differ.
 
+## One-port router
+
+JoltDesk reaches the models through one local router. Its files are in `tools/one-port/`; what it does and how to set
+it up on a new PC is in [ROUTER.md](ROUTER.md).
+
 ## Development commands
 
 Run from `target/upstream-v019` (PowerShell, `%USERPROFILE%\.cargo\bin` on PATH):
