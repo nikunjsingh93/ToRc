@@ -14,6 +14,8 @@
       "backend_model": "ornith-1.5-35b-torc",
       "port": 8084,
       "context": 131072,
+      "vision": true,
+      "reasoning_efforts": ["low", "medium", "high"],
       "cmd": "\"%USERPROFILE%\\Documents\\Models\\Ornith-1.5-35B\\Start ToRc Ornith-1.5-35B.bat\""
     },
     {
@@ -25,6 +27,8 @@
       "backend_model": "inkling-2-mini-torc",
       "port": 8085,
       "context": 131072,
+      "vision": true,
+      "reasoning_efforts": ["low", "medium", "high"],
       "cmd": "\"%USERPROFILE%\\Documents\\Models\\Inkling-2-Mini\\Start ToRc Inkling-2-Mini.bat\""
     }
   ],

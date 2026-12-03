@@ -23,6 +23,10 @@ the repo. When you change one, change the other.
   it equal to the launcher's context argument. Without it JoltDesk treats the size as an estimate and hides the used
   and remaining context.
 
+- Also reports `vision` as `input_modalities` and `reasoning_efforts` as `supports_reasoning` /
+  `reasoning_effort_levels`, so JoltDesk offers images and the thinking control. Set `vision` only for a launcher with
+  `TORC_MMPROJ`.
+
 ## Set it up on a new PC
 
 Needs: Git, Python 3, Rust (`rustup`), Visual Studio Build Tools with the C++ ARM64 component (on Windows ARM64; see
@@ -74,7 +78,7 @@ authentication: the router itself checks no key.
 ## Add a model
 
 Add its launcher `.bat` and an entry in `models.json`: `name`, `aliases`, `backend_model` (the name the launcher gives
-torc-server), `port` (the launcher's), `context` (the launcher's), `cmd`. Restart the router.
+torc-server), `port` (the launcher's), `context` (the launcher's), `vision`, `reasoning_efforts`, `cmd`. Restart the router.
 
 ## Troubleshooting
 

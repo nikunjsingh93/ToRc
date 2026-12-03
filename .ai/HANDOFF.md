@@ -16,6 +16,9 @@ Inkling is tuned on this machine: threads are left unpinned.
 
 ## Recently Completed
 
+- (2026-12-03) Router also reports vision and reasoning efforts (low, medium, high) for both models. Tested by reading
+  `/v1/models` from a second router instance; not yet tried in JoltDesk (needs a router restart and a reconnect).
+
 - (2026-12-03) JoltDesk showed no used / remaining context through the router: its `/v1/models` gave no window, so
   JoltDesk marked the size an estimate and hid it. The router now reports `context` from `models.json` (131072 for
   both). Tested by reading `/v1/models` from a second router instance; not yet seen in JoltDesk.

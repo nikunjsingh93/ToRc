@@ -168,13 +168,19 @@ def with_reply_limit(path, body):
 
 
 def model_entry(name):
-    """One /v1/models entry. "context" in models.json (the launcher's context argument) is reported the way clients
-    read it, so they can show how much of the window is left; without it they can only guess the size."""
+    """One /v1/models entry. What models.json says of a model is reported the way clients read it: "context" (the
+    launcher's context argument, for the used and remaining window), "vision" and "reasoning_efforts"."""
     e = {"id": name, "object": "model", "owned_by": "local", "status": "loaded" if name == current else "unloaded"}
     ctx = MODELS[name].get("context")
     if ctx:
         e["context_window"] = ctx
         e["meta"] = {"n_ctx": ctx}
+    if MODELS[name].get("vision"):  # the launcher loads a projector (TORC_MMPROJ)
+        e["input_modalities"] = ["text", "image"]
+    efforts = MODELS[name].get("reasoning_efforts")
+    if efforts:
+        e["supports_reasoning"] = True
+        e["reasoning_effort_levels"] = efforts
     return e
 
 
