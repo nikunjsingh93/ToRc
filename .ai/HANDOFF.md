@@ -69,6 +69,13 @@ None in the tree. The newest router changes still need a try in JoltDesk (see Ne
 
 ## Known Issues
 
+- Ornith (Qwen format) re-reads nearly the whole chat, keeping only the system mark (2,415 tokens), after a new user
+  message, after stop-and-resend, and after a browser screenshot (JoltDesk's engine sends the image as an extra user
+  message). `model/src/models/qwen/chat.rs` writes an empty think block only on assistant turns after the last user
+  message, so older turns are rewritten when that moves, before the `TORC_CACHE_TAIL` mark. Inferred from the session's
+  token counts and that code; not confirmed with `TORC_CACHE_TRACE`. Proposed fix, deferred by the user on 2026-12-03:
+  an opt-in switch that keeps the empty block on every assistant turn.
+
 - Qwen (Ornith) has not been re-tuned on this build. Whether unpinned threads help it too is unmeasured.
 - Only Inkling was tuned. Gemma 4 and gpt-oss tuning came with the cherry-picks but were not run.
 - The tune file is outside git: a new machine, a reinstall or a kernel change needs `torc-tune` again.
