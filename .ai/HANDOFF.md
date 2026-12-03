@@ -16,6 +16,7 @@ Inkling is tuned on this machine: threads are left unpinned.
 
 ## Recently Completed
 
+- Fixed (2026-12-02/03) JoltDesk's "Inkling generated an incomplete or invalid tool call" through the one-port router. The router lists models as `owned_by: local`, so JoltDesk (auto max output) sent no `max_tokens` and torc-server stopped at its 4096 default in the middle of a long `write` call. `Documents/Models/one-port/router.py` now adds `max_tokens` / `max_output_tokens` (131072, or `default_max_tokens` in models.json) when a request names none (backup: `router.py.bak`). Tested against a mock backend only; needs a router restart and a real JoltDesk retry. torc-server's message for a cut-off call is still the same. No upstream release after v0.1.10 at this check.
 - Reviewed upstream v0.1.10 (released 2026-12-01). Its only speed work is Auto-tune for Inkling 2, Gemma 4 and gpt-oss
   (changelog: Inkling about 7% faster writing on a laptop, Gemma 4 about 10%, gpt-oss about 8%). The rest is Qwen vision,
   Ling 3.0 and docs.
