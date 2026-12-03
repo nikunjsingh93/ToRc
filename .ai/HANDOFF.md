@@ -2,17 +2,17 @@
 
 ## Last Updated
 
-- Date: 2026-12-02
+- Date: 2026-12-03
 - Agent: Claude Code (Sonnet 5.5)
 
 ## Current State
 
-`codex/upstream-joltdesk` (worktree `target/upstream-v019`) builds and its `torc-model` tests pass. It is upstream v0.1.9
-plus the JoltDesk features plus the v0.1.10 Auto-tune commits. Both launchers in `Documents/Models/`
-(`Inkling-2-Mini`, `Ornith-1.5-35B`) run `target\upstream-v019\target\release\torc-server.exe`, so they run this build.
-`Documents/Models/one-port/router.py` (started by `Start Torc one-port.bat`, port 8080) picks the launcher from the
-request's `model` field, keeps one model in RAM, and unloads it after 10 idle minutes (`one-port/models.json`).
-Inkling is tuned on this machine: threads are left unpinned.
+`codex/upstream-joltdesk` (worktree `target/upstream-v019`; the fork's `main` is kept equal) is upstream v0.1.9 plus
+the JoltDesk features plus the v0.1.10 Auto-tune commits. Both launchers in `Documents/Models/` run
+`target/upstream-v019/target/release/torc-server.exe`, last built with `--features torc-model/gpu`.
+JoltDesk reaches them through the one-port router on 8080 (`.ai/ROUTER.md`; files in `tools/one-port/`, the running
+copies in `Documents/Models/`). The router reports each model's context, vision and reasoning efforts, adds a reply
+limit, and ends its servers with its window. Inkling is tuned on this machine: threads unpinned.
 
 ## Recently Completed
 
@@ -58,15 +58,14 @@ Inkling is tuned on this machine: threads are left unpinned.
 
 ## Files Changed
 
-- Cherry-picked Auto-tune: `model/src/runtime/tune.rs`, `model/src/bin/torc-tune.rs`, `model/src/models/inkling/`,
-  `model/src/models/{gemma,gptoss}/`, `model/src/runtime/{pipe,profile}.rs`, `AUTOTUNE.md`, `SWITCHES.md`, `GUIDE.md`,
-  `TWO-BOX.md` (run `git show --stat` on those commits for the exact list).
-- Docs: `AGENTS.md`, `CLAUDE.md`, `.ai/PROJECT.md`, `.ai/HANDOFF.md`, `.ai/VISION.md` (one note added), `.ai/archive/*`.
-  No application code changed in the docs commits.
+- Auto-tune cherry-picks: `model/src/runtime/`, `model/src/bin/torc-tune.rs`, `model/src/models/`, and docs (run
+  `git show --stat` on the commits listed above).
+- Router: `tools/one-port/` (`router.py`, `models.json`, start script, launcher copies).
+- Docs: `AGENTS.md`, `CLAUDE.md`, `.ai/` (PROJECT, HANDOFF, ROUTER, FLASH-NEXT-MILLIE, VISION note, archive).
 
 ## Work in Progress
 
-None open. Nothing unfinished in the tree.
+None in the tree. The newest router changes still need a try in JoltDesk (see Next Steps).
 
 ## Known Issues
 
@@ -81,20 +80,22 @@ None open. Nothing unfinished in the tree.
 
 ## Verification
 
-- `cargo build --release --bins -p torc-model` in `target/upstream-v019`: succeeded.
-- `cargo test --release -p torc-model`: 100 passed, 0 failed, 8 ignored.
-- `torc-tune` on Inkling: completed, results above.
-- Benchmark script (in the session scratchpad, not in the repo) ran four servers with `TORC_PIN` unset, 1, 1, unset.
-- Not run: Clippy, `cargo fmt --check`, the router end to end, any JoltDesk chat on the new build, Ornith.
+- `cargo build --release --workspace --features torc-model/gpu` (2026-12-03): succeeded.
+- `cargo test --release -p torc-model --features gpu`: 100 passed, 0 failed, 8 ignored.
+- `torc-tune` on Inkling, and pinned against unpinned on fresh servers from a console and the router's way.
+- Router: reply limit tested against a mock backend; kill-on-close with a stand-in child; `/v1/models` read from a
+  second instance.
+- Not run: Clippy, `cargo fmt --check`, Ornith on the current build, and in JoltDesk the context display, images and
+  thinking levels through the router.
 
 ## Next Steps
 
-1. Restart the one-port router so Inkling loads the new build, and use it in JoltDesk for a real chat.
-2. Run `torc-tune` on `Ornith-1.5-35B-Q4_K_M.torc` (keep the machine idle) and compare pinned and unpinned with
-   `TORC_PIN=1`, as done for Inkling.
-3. The `custom-final` tag is on GitHub; check it out to recover Bonsai, NVFP4, idle unload or the fork's Inkling code.
-4. If more of v0.1.10 is wanted (Qwen vision, Ling 3.0), reconcile the two vision implementations first; the conflicting
-   files are listed in `.ai/PROJECT.md` under Pitfalls.
+1. Restart the router, reconnect its API in JoltDesk, and check: used / remaining context, an image, the thinking
+   levels, a long file write, and that closing the router window leaves no `torc-server.exe`.
+2. Start and time Ornith on the GPU build; run `torc-tune` on it and compare with `TORC_PIN=1`.
+3. If more of v0.1.10 is wanted (Qwen vision, Ling 3.0), reconcile the two vision implementations first; the
+   conflicting files are listed in `.ai/PROJECT.md` under Pitfalls.
+4. The `custom-final` tag on GitHub holds Bonsai, NVFP4, idle unload and the old fork Inkling code.
 
 ## Additional Context
 
