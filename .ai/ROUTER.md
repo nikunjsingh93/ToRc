@@ -19,6 +19,10 @@ the repo. When you change one, change the other.
 - A server already listening on a model's port that the router did not start is adopted, and is not stopped by the
   router.
 
+- Reports each model's window in `/v1/models` (`context_window`, `meta.n_ctx`) from `context` in `models.json`; keep
+  it equal to the launcher's context argument. Without it JoltDesk treats the size as an estimate and hides the used
+  and remaining context.
+
 ## Set it up on a new PC
 
 Needs: Git, Python 3, Rust (`rustup`), Visual Studio Build Tools with the C++ ARM64 component (on Windows ARM64; see
@@ -70,7 +74,7 @@ authentication: the router itself checks no key.
 ## Add a model
 
 Add its launcher `.bat` and an entry in `models.json`: `name`, `aliases`, `backend_model` (the name the launcher gives
-torc-server), `port` (the launcher's), `cmd`. Restart the router.
+torc-server), `port` (the launcher's), `context` (the launcher's), `cmd`. Restart the router.
 
 ## Troubleshooting
 

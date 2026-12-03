@@ -167,6 +167,17 @@ def with_reply_limit(path, body):
     return json.dumps(j).encode()
 
 
+def model_entry(name):
+    """One /v1/models entry. "context" in models.json (the launcher's context argument) is reported the way clients
+    read it, so they can show how much of the window is left; without it they can only guess the size."""
+    e = {"id": name, "object": "model", "owned_by": "local", "status": "loaded" if name == current else "unloaded"}
+    ctx = MODELS[name].get("context")
+    if ctx:
+        e["context_window"] = ctx
+        e["meta"] = {"n_ctx": ctx}
+    return e
+
+
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"   # body ends when the connection closes: streaming needs no chunking
     server_version = "one-port/1.0"
@@ -196,8 +207,7 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0]
         if path in ("/v1/models", "/models"):
-            data = [{"id": n, "object": "model", "owned_by": "local",
-                     "status": "loaded" if n == current else "unloaded"} for n in MODELS]
+            data = [model_entry(n) for n in MODELS]
             return self.reply(200, {"object": "list", "data": data})
         if path in ("/health", "/"):
             return self.reply(200, {"status": "ok", "loaded": current, "models": list(MODELS)})
