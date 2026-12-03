@@ -76,7 +76,7 @@ torc-server), `port` (the launcher's), `cmd`. Restart the router.
 
 - A reply cut off or an "incomplete tool call": check the router is the current copy (the reply limit above).
 - Very slow after a restart: look for a second or leftover `torc-server.exe` in Task Manager and end it.
-- **Unpinned threads:** the Inkling tune on the main machine chose unpinned threads, measured from a console. Through
-  the router the server has no window, and a server left over from a closed router was seen writing about 2 tok/s
-  instead of about 20, with only part of the cores busy. The cause was being tested on 2026-12-03; see HANDOFF.md.
-  `set "TORC_PIN=1"` in the launcher overrides the tune.
+- **Unpinned threads:** the Inkling tune on the main machine chose unpinned threads. Launched the router's way (no
+  window) on fresh servers it is still faster than `TORC_PIN=1` (prompt about 11.0 s against 14.4 s, writing median
+  19.2 against 16.6 tok/s). About 2 tok/s was seen once, from a server left over by a closed router window; that state
+  was not reproduced. If it returns with no leftover process, try `set "TORC_PIN=1"` in the launcher.

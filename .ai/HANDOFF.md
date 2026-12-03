@@ -19,12 +19,16 @@ Inkling is tuned on this machine: threads are left unpinned.
 - (2026-12-03) Router: closing its window now ends the model servers too (kill-on-close job object; tested with a
   stand-in child, not yet with a model). Copied the router, its config and the launchers into `tools/one-port/` and
   wrote `.ai/ROUTER.md` (new-PC setup).
-- (2026-12-03) Slow writing after a router restart: the leftover server wrote about 1.9 tok/s (server timings) with
-  only some cores busy. It was stopped, and pinned against unpinned is being measured through the router's launch
-  method. Result not yet recorded here.
-- Found: the 2026-12-02 rebuild used `cargo build --release --bins -p torc-model`, without `--features torc-model/gpu`,
-  so the server the launchers run lost the GPU tier that Ornith's `TORC_GPU_ATTN=1` uses. Needs a rebuild with the
-  feature once no server is running.
+- (2026-12-03) Slow writing after a router restart: a server left over from the closed router window was adopted and
+  wrote about 1.9 tok/s (server timings) with only some cores busy. After stopping it, fresh servers launched the
+  router's way (through the .bat, no window; order unpinned, pinned, pinned, unpinned; 700 random words, 128 reply
+  tokens, 20 s between requests) gave, unpinned: prompt about 11.0 s, writing median 19.2 tok/s (12.7 to 20.9);
+  `TORC_PIN=1`: prompt about 14.4 s, writing median 16.6 (14.2 to 18.3). The tune stays. The 2 tok/s state was not
+  reproduced, so its cause is not proven; the leftover process is the only difference known. The router's job object
+  now prevents leftovers.
+- (2026-12-03) Rebuilt with `cargo build --release --workspace --features torc-model/gpu` (the 2026-12-02 rebuild had
+  left the GPU feature out, so Ornith had no GPU tier in between). `cargo test --release -p torc-model --features gpu`:
+  100 passed, 8 ignored. Ornith was not started or measured on this build.
 
 - Fixed (2026-12-02/03) JoltDesk's "Inkling generated an incomplete or invalid tool call" through the one-port router. The router lists models as `owned_by: local`, so JoltDesk (auto max output) sent no `max_tokens` and torc-server stopped at its 4096 default in the middle of a long `write` call. `Documents/Models/one-port/router.py` now adds `max_tokens` / `max_output_tokens` (131072, or `default_max_tokens` in models.json) when a request names none (backup: `router.py.bak`). Tested against a mock backend only; needs a router restart and a real JoltDesk retry. torc-server's message for a cut-off call is still the same. No upstream release after v0.1.10 at this check.
 - Reviewed upstream v0.1.10 (released 2026-12-01). Its only speed work is Auto-tune for Inkling 2, Gemma 4 and gpt-oss
