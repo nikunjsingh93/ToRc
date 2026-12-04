@@ -758,6 +758,8 @@ pub struct Ngram {
     per: usize,
     kern: usize,
     eos: u32,
+    /// the id an image's rows are hashed as (ple.image_token_id; the end-of-sequence id in a file without it)
+    img: u32,
     dim: usize,
     mult: Vec<u64>,
     off: Vec<u32>,
@@ -882,12 +884,15 @@ impl Ngram {
         };
         // the end-of-sequence id the windows cut at is in the file's (sliced) numbering too
         let eos = if (eos as usize) < idmap.len() { idmap[eos as usize] } else { eos };
+        let img = m.arch_u32("ple.image_token_id").filter(|&t| t != 0);
+        let img = img.map_or(eos, |t| idmap.get(t as usize).copied().unwrap_or(t));
         Ok(Some(Ngram {
             layer: l,
             n,
             per,
             kern,
             eos,
+            img,
             dim,
             mult,
             off: off.iter().map(|&v| v as u32).collect(),
@@ -950,7 +955,9 @@ impl Ngram {
             let cn = c1 - c0;
             for j in c0..c1 {
                 let t = tokens[j];
-                self.tok[(pos0 + j) % NG_RING] = self.idmap.get(t as usize).copied().unwrap_or(t) as i32;
+                let id =
+                    if crate::vision::is_row(t) { self.img } else { self.idmap.get(t as usize).copied().unwrap_or(t) };
+                self.tok[(pos0 + j) % NG_RING] = id as i32;
             }
             {
                 // each token's rows of the table (they page-fault on the mapping, so they are spread over the pool, one

@@ -1266,10 +1266,15 @@ impl Model {
         let mut x = vec![0.0f32; dm];
         hm.res.resize(n * d, 0.0);
         for (t, &tok) in tokens.iter().enumerate() {
-            if tok as usize >= emb.shape().1 {
+            if crate::vision::is_row(tok) {
+                if !crate::vision::copy_row(tok, &mut x) {
+                    return err("an image in the prompt is no longer known (send it again)");
+                }
+            } else if tok as usize >= emb.shape().1 {
                 return err("token out of range");
+            } else {
+                kops::dequantize(emb.t.ty, &emb.data[tok as usize * rb..(tok as usize + 1) * rb], &mut x);
             }
-            kops::dequantize(emb.t.ty, &emb.data[tok as usize * rb..(tok as usize + 1) * rb], &mut x);
             for s in 0..hc {
                 hm.res[t * d + s * dm..t * d + (s + 1) * dm].copy_from_slice(&x);
             }

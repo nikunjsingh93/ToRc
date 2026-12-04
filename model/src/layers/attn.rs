@@ -1090,7 +1090,7 @@ fn qsa_prepare_in(w: &Weights, h: &Hparams, ly: &AttnLayer, kv: &mut KvCache, xn
             *v *= 1.0f32 / kp as f32;
         }
         crate::hc::norm_gg(&mut nrm, &acc, &ix.kn, eps);
-        crate::ops::rope_row(&mut cs, &mut sn, (q * kp) as u32, h.n_rot, h.rope_base);
+        crate::vision::rope_slot(&mut cs, &mut sn, (q * kp) as u32, h.n_rot, h.rope_base);
         rope_neox(&mut nrm, n_rot, &cs, &sn);
         for i in 0..dim {
             kv.ix_pk[q * dim + i] = kernels::f16_to_f32(kops::fp32_to_fp16(nrm[i]));
@@ -1104,7 +1104,7 @@ fn qsa_prepare_in(w: &Weights, h: &Hparams, ly: &AttnLayer, kv: &mut KvCache, xn
     let mut qv = vec![0.0f32; n * nh * dim];
     crate::hc::bf16_mm(ix.q.get(w), nh * dim, dm, xn, &mut qv, n);
     for j in 0..n {
-        crate::ops::rope_row(&mut cs, &mut sn, (p0 + j) as u32, h.n_rot, h.rope_base);
+        crate::vision::rope_slot(&mut cs, &mut sn, (p0 + j) as u32, h.n_rot, h.rope_base);
         for hh in 0..nh {
             let v = &mut qv[(j * nh + hh) * dim..(j * nh + hh + 1) * dim];
             nrm.copy_from_slice(v);

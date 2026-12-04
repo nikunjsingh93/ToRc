@@ -8,7 +8,7 @@
 ## Current State
 
 `codex/upstream-joltdesk` (worktree `target/upstream-v019`; the fork's `main` is kept equal) is upstream v0.1.9 plus
-the JoltDesk features plus the v0.1.10 Auto-tune commits. Both launchers in `Documents/Models/` run
+the JoltDesk features plus the v0.1.10 Auto-tune commits. The ToRc launchers in `Documents/Models/` (Qwen4, Inkling) run
 `target/upstream-v019/target/release/torc-server.exe`, last built with `--features torc-model/gpu`.
 JoltDesk reaches them through the one-port router on 8080 (`.ai/ROUTER.md`; files in `tools/one-port/`, the running
 copies in `Documents/Models/`). The router reports each model's context, vision and reasoning efforts, adds a reply
@@ -16,6 +16,16 @@ limit, and ends its servers with its window. Inkling is tuned on this machine: t
 
 ## Recently Completed
 
+- (2026-12-04) Qwen4 reads images: the hyper-connection embedding takes image rows, the n-gram lookup hashes them as
+  `ple.image_token_id` (llama.cpp's rule) and the QSA indexer uses the images' positions. The launcher sets
+  `TORC_MMPROJ` to `mmproj-Qwen4-35B-A3B-F16.gguf` (copied from Unsloth's download). Checked on made-up pictures
+  (shapes and text, a table, two images, an image before a 5,900-token prompt) and once through the router; not
+  compared with llama.cpp. About 3.3 GB of RAM stayed free after those requests.
+- (2026-12-04) Ornith was removed at the user's request: its router entry and repo launcher, and, with the user's
+  confirmation, `Documents/Models/Ornith-1.5-35B` and the GenieX copy under `.cache/geniex`. The router's default is
+  now `qwen4-35b-a3b`. Older notes below that name Ornith are history.
+- (2026-12-04) UD-Q4_K_XL was not downloaded: it is about 1 GB larger than UD-Q4_K_M, so no faster is expected on this
+  CPU (not measured here).
 - (2026-12-03/04) Qwen4-35B-A3B (unsloth UD-Q4_K_M, arch `qwen4exp`) runs in ToRc. Added: its tokenizer
   (`ignore_merges`), chat template (`models/qwen/chat4.rs`), merged tensors (split at load, `runtime/weights.rs`) and
   an f32 router for files that store it in F32. Launcher: `Documents\Models\Qwen4-35B-A3B\` (port 8087, context
@@ -33,7 +43,6 @@ limit, and ends its servers with its window. Inkling is tuned on this machine: t
     slower (19.2 against 22.8 tok/s on prose), so the fix was removed and server drafting stays off.
   - Ornith writes faster: 43.5 tok/s without drafts, 64 (median) with; per token in `torc-run` 21 ms against 36 ms,
     most of the gap in the hyper-connection mixing, experts and DeltaNet.
-  - Code is not committed.
 - (2026-12-03) Router also reports vision and reasoning efforts (low, medium, high) for both models. Tested by reading
   `/v1/models` from a second router instance; not yet tried in JoltDesk (needs a router restart and a reconnect).
 

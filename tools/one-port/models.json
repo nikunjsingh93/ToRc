@@ -1,7 +1,7 @@
 {
   "port": 8080,
   "host": "127.0.0.1",
-  "default": "ornith-1.5-35b",
+  "default": "qwen4-35b-a3b",
   "idle_unload_minutes": 10,
   "ready_timeout_seconds": 600,
   "models": [
@@ -14,22 +14,9 @@
       "backend_model": "qwen4-35b-a3b-torc",
       "port": 8087,
       "context": 131072,
-      "vision": false,
-      "reasoning_efforts": ["low", "medium", "high"],
-      "cmd": "\"%USERPROFILE%\\Documents\\Models\\Qwen4-35B-A3B\\Start ToRc Qwen4-35B-A3B.bat\""
-    },
-    {
-      "name": "ornith-1.5-35b",
-      "aliases": [
-        "ornith",
-        "ornith-1.5-35b-torc"
-      ],
-      "backend_model": "ornith-1.5-35b-torc",
-      "port": 8084,
-      "context": 131072,
       "vision": true,
       "reasoning_efforts": ["low", "medium", "high"],
-      "cmd": "\"%USERPROFILE%\\Documents\\Models\\Ornith-1.5-35B\\Start ToRc Ornith-1.5-35B.bat\""
+      "cmd": "\"%USERPROFILE%\\Documents\\Models\\Qwen4-35B-A3B\\Start ToRc Qwen4-35B-A3B.bat\""
     },
     {
       "name": "inkling-2-mini",
