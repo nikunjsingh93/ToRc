@@ -2,7 +2,7 @@
 
 ## Last Updated
 
-- Date: 2026-12-03
+- Date: 2026-12-04
 - Agent: Claude Code (Sonnet 5.5)
 
 ## Current State
@@ -16,6 +16,24 @@ limit, and ends its servers with its window. Inkling is tuned on this machine: t
 
 ## Recently Completed
 
+- (2026-12-03/04) Qwen4-35B-A3B (unsloth UD-Q4_K_M, arch `qwen4exp`) runs in ToRc. Added: its tokenizer
+  (`ignore_merges`), chat template (`models/qwen/chat4.rs`), merged tensors (split at load, `runtime/weights.rs`) and
+  an f32 router for files that store it in F32. Launcher: `Documents\Models\Qwen4-35B-A3B\` (port 8087, context
+  131072, NPU, GPU, `TORC_DECODE_THREADS=12`); in the one-port router as `qwen4-35b-a3b`. The router launcher is now
+  `Start Models one-port.bat`. Tested through 8080 with one request. No vision (no projector downloaded).
+  - Against llama.cpp: mean NLL 1.876 / 1.881 (600 tokens) and, over the last 600 of 3,200 tokens, 1.934 / 1.953
+    (ToRc / llama.cpp). Per-token logprobs still differ (top token 43 of 48 on one short test); blocks match when
+    given llama.cpp's inputs, but the whole end-to-end gap is not explained.
+  - `torc-tune` (NPU + GPU): block 256, even split, unpinned.
+  - Against Unsloth's llama.cpp command (its ngram + MTP drafting on): reading 4k about 168 against 134 tok/s, 8k 159
+    against 126. Writing through the server: ToRc 27.1 with 12 reply threads (22.5 with 18), steady; llama.cpp 30.1
+    and 25.2 in two runs.
+  - About 5.5 of 47.6 GB free after loading at context 131072.
+  - The in-file MTP block drafts correctly in `torc-run` (same ids) with a one-line group fix in `mtp_hc.rs`, but was
+    slower (19.2 against 22.8 tok/s on prose), so the fix was removed and server drafting stays off.
+  - Ornith writes faster: 43.5 tok/s without drafts, 64 (median) with; per token in `torc-run` 21 ms against 36 ms,
+    most of the gap in the hyper-connection mixing, experts and DeltaNet.
+  - Code is not committed.
 - (2026-12-03) Router also reports vision and reasoning efforts (low, medium, high) for both models. Tested by reading
   `/v1/models` from a second router instance; not yet tried in JoltDesk (needs a router restart and a reconnect).
 

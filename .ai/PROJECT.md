@@ -67,6 +67,8 @@ Run from `target/upstream-v019` (PowerShell, `%USERPROFILE%\.cargo\bin` on PATH)
   eight files (below). Take release changes that matter for speed, one commit at a time.
 - Every fork addition stays off by default behind a documented switch (upstream's CONTRIBUTING rule).
 - Docs: upstream's `AGENTS.md` is kept as written; the fork's own section is the last one.
+- qwen4exp: a router stored in F32 (Qwen4) is multiplied in f32; a BF16 one (Flash Next) is left as it was. Drafting
+  stays off for the architecture: a batched verify pass costs more than its accepted drafts save.
 
 ## Pitfalls
 

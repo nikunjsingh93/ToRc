@@ -2,7 +2,7 @@
 title One-port model router  -  http://127.0.0.1:8080/v1
 echo.
 echo  One endpoint for all models : http://127.0.0.1:8080/v1
-echo  Model names                 : ornith-1.5-35b , inkling-2-mini
+echo  Model names                 : ornith-1.5-35b , qwen4-35b-a3b , inkling-2-mini
 echo  Pick the model with the "model" field in each request.
 echo  The first request to a model starts its ToRc launcher (takes a while to load).
 echo  Only one model is kept in RAM: asking for the other one swaps them.

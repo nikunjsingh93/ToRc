@@ -407,6 +407,7 @@ impl Engine {
     fn prompt(msgs: &[Value], tools: &[Value]) -> String {
         match chat() {
             Chat::Qwen => super::chat::prompt(msgs, tools),
+            Chat::Qwen4 => super::chat4::prompt(msgs, tools, "high"),
             Chat::Glm => crate::models::glm::chat::prompt(msgs, tools),
             Chat::Ernie => crate::models::ernie::chat::prompt(msgs, tools),
             Chat::Kimi => crate::models::moonlight::chat::prompt(msgs, tools),
@@ -909,7 +910,7 @@ impl Engine {
         let (mut inside, mut nthink, mut trim) = (think, 0usize, false);
         // the calls the reply makes: the body of each <tool_call> .. </tool_call>, kept out of the text
         let (mut calls, mut call, mut in_tool) = (Vec::<String>::new(), Vec::<u8>::new(), false);
-        let streams = chat() == Chat::Qwen && crate::switches::on("TORC_QWEN_STREAM_CALLS");
+        let streams = qwen_format() && crate::switches::on("TORC_QWEN_STREAM_CALLS");
         let (mut cs, mut ncalls) = (None::<super::chat::CallStream>, 0usize);
         // a model with no tool-call tokens writes its calls as text: they are found in what would be sent
         let mut text_calls = matches!(chat(), Chat::Ernie | Chat::Kimi).then(json_calls::TextCalls::default);
@@ -1081,6 +1082,8 @@ impl Engine {
 #[derive(Clone, Copy, PartialEq)]
 enum Chat {
     Qwen,
+    /// Qwen4 (tokenizer pre "qwen4"): qwen/chat4.rs
+    Qwen4,
     Ernie,
     Glm,
     /// LFM2 / LFM2.5: no reasoning opener (llama-server opens its turn with the plain assistant header, thinking on or
@@ -1092,6 +1095,11 @@ static CHAT: std::sync::OnceLock<Chat> = std::sync::OnceLock::new();
 
 fn chat() -> Chat {
     CHAT.get().copied().unwrap_or(Chat::Qwen)
+}
+
+/// Whether the model is of the Qwen family's own formats, which share their tags and call XML.
+fn qwen_format() -> bool {
+    matches!(chat(), Chat::Qwen | Chat::Qwen4)
 }
 
 /// The markers this family's prompt format writes that its vocabularies keep as added tokens, not control tokens:
@@ -1117,7 +1125,12 @@ impl Engine {
     /// The request's prompt, with what the user, the tools and the tool servers wrote made safe to put in it.
     fn prompt_of(&self, c: &api::Chat) -> String {
         let d: &dyn Fn(&str) -> std::borrow::Cow<str> = &|t| self.tok.defuse(t, MARKERS);
-        Engine::prompt(&defused(&c.msgs, d), &defused_tools(&c.tools, d))
+        let (msgs, tools) = (defused(&c.msgs, d), defused_tools(&c.tools, d));
+        if chat() == Chat::Qwen4 {
+            let think = c.think.unwrap_or(self.think_default) && self.reasons;
+            return super::chat4::prompt(&msgs, &tools, super::chat4::effort(think, c.effort.as_deref()));
+        }
+        Engine::prompt(&msgs, &tools)
     }
 }
 
@@ -1127,7 +1140,7 @@ impl Serve for Engine {
     }
 
     fn effort_levels(&self) -> &'static [&'static str] {
-        if self.reasons && chat() == Chat::Qwen { &api::EFFORT_LEVELS } else { &[] }
+        if self.reasons && qwen_format() { &api::EFFORT_LEVELS } else { &[] }
     }
 
     fn count(&self, c: &api::Chat) -> usize {
@@ -1157,7 +1170,9 @@ impl Serve for Engine {
         // a reasoning model's turn is opened the way the template opens it: with the reasoning opened, or with it
         // passed empty; any other model's turn opens on its reply GLM-4.7 opens it with "<think>", or with "</think>"
         // when thinking is off (its template's enable_thinking)
-        let opener = if chat() == Chat::Glm {
+        let opener = if chat() == Chat::Qwen4 {
+            super::chat4::opener(think)
+        } else if chat() == Chat::Glm {
             if think { "<think>" } else { "</think>" }
         } else if !self.reasons || chat() == Chat::Lfm2 {
             ""
@@ -1174,7 +1189,7 @@ impl Serve for Engine {
                 self.images.push(vision::embed(projector, &image, vision::max_rows())?);
             }
         }
-        let cap = if think && chat() == Chat::Qwen && self.reason_end.is_some() { c.think_budget } else { None };
+        let cap = if think && qwen_format() && self.reason_end.is_some() { c.think_budget } else { None };
         let (prompt, mut output, reasoning, mut finish, mut calls) =
             self.run(&text, opener, c.max, think, cap, &[], &mut sp, emit, &c.tools, on_call, progress)?;
         if finish == "think_cap" {
@@ -1204,7 +1219,7 @@ impl Serve for Engine {
             calls = c2;
         }
         let calls = match chat() {
-            Chat::Qwen => super::chat::read(&calls, &c.tools),
+            Chat::Qwen | Chat::Qwen4 => super::chat::read(&calls, &c.tools),
             Chat::Glm => crate::models::glm::chat::read(&calls, &c.tools),
             Chat::Lfm2 => crate::models::lfm2::chat::read(&calls),
             Chat::Ernie | Chat::Kimi => json_calls::read(&calls),
@@ -1251,6 +1266,7 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
         Some((Some("deepseek2"), Some("glm4"))) => Chat::Glm,
         Some((Some("deepseek2"), Some("kimi-k2"))) => Chat::Kimi,
         Some((Some("lfm2moe"), _)) => Chat::Lfm2,
+        Some((_, Some("qwen4"))) => Chat::Qwen4,
         _ => Chat::Qwen,
     });
     // "</s>": a SentencePiece model's end of sequence (ERNIE 4.5); "<|user|>" and "<|observation|>": GLM's turn ends.
@@ -1346,7 +1362,7 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
     let meta = format::meta::Meta::parse(&e.m.w.file.metadata).ok();
     // TORC_MMPROJ=<mmproj .gguf>: images in requests (vision.rs); the Qwen chat format only
     if let Some(p) = crate::switches::get("TORC_MMPROJ").filter(|p| !p.is_empty()) {
-        match (chat() == Chat::Qwen && !e.m.piped(), e.tok.find("<|image_pad|>"), vision::Mmproj::open(&p)) {
+        match (qwen_format() && !e.m.piped(), e.tok.find("<|image_pad|>"), vision::Mmproj::open(&p)) {
             (true, Some(pad), Ok(mp)) if mp.out_dim() == e.m.h.d_model as usize => {
                 // the model's M-RoPE sections (rotation pairs for time, height, width), when its file gives them
                 if let Some(s) = meta.as_ref().and_then(|mm| mm.ints(&mm.arch_key("rope.dimension_sections")))

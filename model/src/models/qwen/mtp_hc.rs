@@ -190,7 +190,7 @@ impl MtpHc {
         let mut xq = Q8::new(n * nb);
         for part in 0..2 {
             hc_mix(ow, h, &self.mix.mix[part], &res, 0, n, &mut xn, &mut self.bufs);
-            prep(dm, &mut xn, xq.view_mut(), n);
+            prep(dm, &mut xn, xq.view_mut(), n, true);
             x.fill(0.0);
             if part == 1 {
                 moe_tokens(ow, &self.moe, &xn, xq.view(), &mut x, n)?;

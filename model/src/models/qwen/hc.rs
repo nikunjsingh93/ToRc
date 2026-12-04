@@ -1244,8 +1244,8 @@ pub fn combine(h: &Hparams, res: &mut [f32], out: &[f32], inj: &[f32], n: usize)
     prof.lap(6);
 }
 
-/// A block's input from the mix: xq = Q8 as ggml quantises it, then xn rounded to bf16.
-pub fn prep(dm: usize, xn: &mut [f32], xq: Q8m, n: usize) {
+/// A block's input from the mix: xq = Q8 as ggml quantises it, then, with `bf16`, xn rounded to bf16.
+pub fn prep(dm: usize, xn: &mut [f32], xq: Q8m, n: usize, bf16: bool) {
     let mut prof = crate::Laps::start(&HC_NS);
     let nb = dm / QK;
     let (xp, qp) = (SyncPtr::new(xn), crate::pool::Q8Ptr::new(xq));
@@ -1253,6 +1253,9 @@ pub fn prep(dm: usize, xn: &mut [f32], xq: Q8m, n: usize) {
         // SAFETY: item j owns row j of xn and of xq
         let (x, q) = unsafe { (xp.slice(j * dm, dm), qp.slice(j * nb, nb)) };
         kops::q8k_quantize_gg(x, q);
+        if !bf16 {
+            return;
+        }
         for v in x.iter_mut() {
             *v = to_bf16(*v);
         }

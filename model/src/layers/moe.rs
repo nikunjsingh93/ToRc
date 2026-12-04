@@ -1041,8 +1041,9 @@ pub struct MoeLayer {
     pub sigmoid: bool,
     pub norm_w: bool,
     pub w_scale: f32,
-    /// TORC_ROUTER_F32=1: the router also kept in f32, and the logits taken from it instead of the fp16 copy (a test of
-    /// what the fp16 rounding does to the expert choice; empty otherwise)
+    /// the router also kept in f32, and the logits taken from it instead of the fp16 copy: a qwen4exp file with an F32
+    /// router (use_f32_router), or TORC_ROUTER_F32=1 (a test of what the fp16 rounding does to the expert choice);
+    /// empty otherwise
     pub router32: Vec<f32>,
 }
 
@@ -1065,6 +1066,16 @@ fn logits_f32(ly: &MoeLayer, xn: &[f32], dm: usize, ne: usize, n: usize, logits:
 }
 
 impl MoeLayer {
+    /// qwen4exp: a file that stores the router in F32 (Qwen4) has it multiplied in f32, over the mix as it is, as
+    /// llama.cpp does; a BF16 router (Flash Next) keeps the fp16 copy over the bf16 mix.
+    pub fn use_f32_router(&mut self, w: &Weights) -> Result<()> {
+        let r = w.layer(self.layer, "ffn_gate_inp.weight")?;
+        if r.t.ty == 0 {
+            self.router32 = r.f32s()?;
+        }
+        Ok(())
+    }
+
     pub fn load(w: &Weights, l: u32, group: u32) -> Result<MoeLayer> {
         if w.tensor(&format!("blk.{l}.ffn_gate_inp.weight")).is_none() && w.layer_experts(group).n_expert == 1 {
             // qwen35's dense FFN layers have no router: the FFN runs as a single expert behind an all-zero router, and
@@ -1589,9 +1600,9 @@ fn moe_tokens_inner(
         });
     }
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    let by_rows = ly.hc || n < 32;
+    let by_rows = ly.router32.is_empty() && (ly.hc || n < 32);
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    let by_rows = true;
+    let by_rows = ly.router32.is_empty();
     if by_rows {
         let lp = SyncPtr::new(&mut logits);
         pool::par_for(ne.div_ceil(8), &|i| {

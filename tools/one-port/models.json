@@ -6,6 +6,19 @@
   "ready_timeout_seconds": 600,
   "models": [
     {
+      "name": "qwen4-35b-a3b",
+      "aliases": [
+        "qwen4",
+        "qwen4-35b-a3b-torc"
+      ],
+      "backend_model": "qwen4-35b-a3b-torc",
+      "port": 8087,
+      "context": 131072,
+      "vision": false,
+      "reasoning_efforts": ["low", "medium", "high"],
+      "cmd": "\"%USERPROFILE%\\Documents\\Models\\Qwen4-35B-A3B\\Start ToRc Qwen4-35B-A3B.bat\""
+    },
+    {
       "name": "ornith-1.5-35b",
       "aliases": [
         "ornith",

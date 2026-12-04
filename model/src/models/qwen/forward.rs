@@ -220,6 +220,9 @@ impl Model {
             let hc = h.hc > 0;
             let mut moe = MoeLayer::load(&w, l, group)?;
             moe.hc = hc;
+            if hc {
+                moe.use_f32_router(&w)?;
+            }
             // deepseek2's gating (sigmoid, renormalised, scaled), for routed layers only: a dense layer's one expert
             // has no router and keeps its weight of 1
             if w.layer_experts(group).n_expert > 1 {
@@ -1787,7 +1790,9 @@ impl Model {
             let lh = ly.hc.as_ref().unwrap();
             for part in 0..2 {
                 crate::hc::hc_mix(w, &h, &lh.mix[part], &hm.res, 0, n, &mut xn, &mut hm.bufs);
-                crate::hc::prep(dm, &mut xn, xq.view_mut(), n);
+                // an f32 router reads the experts' mix unrounded
+                let bf16 = part == 0 || ly.moe.router32.is_empty();
+                crate::hc::prep(dm, &mut xn, xq.view_mut(), n, bf16);
                 x.fill(0.0);
                 lap(&mut p.norm, &mut tm);
                 if part == 1 {
