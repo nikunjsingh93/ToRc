@@ -7,15 +7,31 @@
 
 ## Current State
 
-`codex/upstream-joltdesk` (worktree `target/upstream-v019`; the fork's `main` is kept equal) is upstream v0.1.9 plus
-the JoltDesk features plus the v0.1.10 Auto-tune commits. The ToRc launchers in `Documents/Models/` (Qwen4, Inkling) run
-`target/upstream-v019/target/release/torc-server.exe`, last built with `--features torc-model/gpu`.
-JoltDesk reaches them through the one-port router on 8080 (`.ai/ROUTER.md`; files in `tools/one-port/`, the running
-copies in `Documents/Models/`). The router reports each model's context, vision and reasoning efforts, adds a reply
-limit, and ends its servers with its window. Inkling is tuned on this machine: threads unpinned.
+`codex/upstream-joltdesk` (worktree `target/upstream-v019`) is upstream v0.1.9 plus the JoltDesk features, the v0.1.10
+Auto-tune commits and Qwen4-35B-A3B support with images (`aca0d51`, `04edab6`). Pushed to `origin`, with the fork's
+`main` fast-forwarded to match.
+
+On this machine the one-port router (port 8080, `.ai/ROUTER.md`; started by `Documents\Models\Start Models
+one-port.bat`) serves:
+
+| Model | Engine | Port | Context | Notes |
+|---|---|---|---|---|
+| `qwen4-35b-a3b` (default) | ToRc | 8087 | 131072 | NPU, GPU, images, 12 reply threads; tuned: block 256, unpinned |
+| `inkling-2-mini` | ToRc | 8085 | 131072 | images; tuned: block 512, unpinned |
+| `qwen3.8-flash-next` | llama.cpp | 8086 | 65536 | images; not part of this repo (only in the running `models.json`) |
+
+The ToRc launchers run `target\upstream-v019\target\release\torc-server.exe`, last built with
+`cargo build --release --workspace --features torc-model/gpu` (2026-12-04, with the image changes).
 
 ## Recently Completed
 
+- (2026-12-04) Disk cleanup, each deletion confirmed by the user, about 72 GB in all: both Ornith folders (below), the
+  GenieX download of Inkling-2-Mini (the original GGUF, so reconverting needs a new download), an Ornith IQ2_XXS left
+  in an old session's scratchpad, `C:\b\mtp-dl`, an unfinished Inkling download under
+  `target\inkling-upstream-compare`, small test models in `react-glass-keep` and a Codex work folder, and Paseo's speech
+  models. Kept: Unsloth's Qwen4 download in the Hugging Face cache (the `.torc` was converted from it).
+- (2026-12-04) Compared published scores of Qwen4-35B-A3B and Qwen3.8 Flash Next for the user (web figures, nothing
+  measured here): Flash Next higher on the harder reasoning tests, Qwen4 close or higher on some coding ones.
 - (2026-12-04) Qwen4 reads images: the hyper-connection embedding takes image rows, the n-gram lookup hashes them as
   `ple.image_token_id` (llama.cpp's rule) and the QSA indexer uses the images' positions. The launcher sets
   `TORC_MMPROJ` to `mmproj-Qwen4-35B-A3B-F16.gguf` (copied from Unsloth's download). Checked on made-up pictures
@@ -30,7 +46,7 @@ limit, and ends its servers with its window. Inkling is tuned on this machine: t
   (`ignore_merges`), chat template (`models/qwen/chat4.rs`), merged tensors (split at load, `runtime/weights.rs`) and
   an f32 router for files that store it in F32. Launcher: `Documents\Models\Qwen4-35B-A3B\` (port 8087, context
   131072, NPU, GPU, `TORC_DECODE_THREADS=12`); in the one-port router as `qwen4-35b-a3b`. The router launcher is now
-  `Start Models one-port.bat`. Tested through 8080 with one request. No vision (no projector downloaded).
+  `Start Models one-port.bat`. Tested through 8080 with one request. (Images were added later, above.)
   - Against llama.cpp: mean NLL 1.876 / 1.881 (600 tokens) and, over the last 600 of 3,200 tokens, 1.934 / 1.953
     (ToRc / llama.cpp). Per-token logprobs still differ (top token 43 of 48 on one short test); blocks match when
     given llama.cpp's inputs, but the whole end-to-end gap is not explained.
@@ -85,51 +101,61 @@ limit, and ends its servers with its window. Inkling is tuned on this machine: t
 
 ## Files Changed
 
-- Auto-tune cherry-picks: `model/src/runtime/`, `model/src/bin/torc-tune.rs`, `model/src/models/`, and docs (run
-  `git show --stat` on the commits listed above).
-- Router: `tools/one-port/` (`router.py`, `models.json`, start script, launcher copies).
-- Docs: `AGENTS.md`, `CLAUDE.md`, `.ai/` (PROJECT, HANDOFF, ROUTER, FLASH-NEXT-MILLIE, VISION note, archive).
+- Qwen4: `model/src/models/qwen/` (`chat4.rs` new; `serve.rs`, `forward.rs`, `hc.rs`, `mtp_hc.rs`, `mod.rs`),
+  `model/src/chat/tok.rs`, `model/src/layers/` (`moe.rs`, `attn.rs`), `model/src/runtime/weights.rs`.
+- Router: `tools/one-port/` (`models.json`, `Start Models one-port.bat`, the Qwen4 launcher; the Ornith one removed).
+- Docs: `.ai/` (HANDOFF, PROJECT, ROUTER).
+- Outside git: `Documents\Models\Qwen4-35B-A3B\` (`.torc`, projector, launcher), the running router copies (earlier
+  versions kept beside `models.json` as `models.before-*.json`).
 
 ## Work in Progress
 
-None in the tree. The newest router changes still need a try in JoltDesk (see Next Steps).
+None in the tree. JoltDesk has not yet been tried against the new router list (see Next Steps).
 
 ## Known Issues
 
-- Ornith (Qwen format) re-reads nearly the whole chat, keeping only the system mark (2,415 tokens), after a new user
-  message, after stop-and-resend, and after a browser screenshot (JoltDesk's engine sends the image as an extra user
-  message). `model/src/models/qwen/chat.rs` writes an empty think block only on assistant turns after the last user
-  message, so older turns are rewritten when that moves, before the `TORC_CACHE_TAIL` mark. Inferred from the session's
-  token counts and that code; not confirmed with `TORC_CACHE_TRACE`. Proposed fix, deferred by the user on 2026-12-03:
-  an opt-in switch that keeps the empty block on every assistant turn.
-
-- Qwen (Ornith) has not been re-tuned on this build. Whether unpinned threads help it too is unmeasured.
-- Only Inkling was tuned. Gemma 4 and gpt-oss tuning came with the cherry-picks but were not run.
-- The tune file is outside git: a new machine, a reinstall or a kernel change needs `torc-tune` again.
-- `torc-tune` printed no final summary line after the pinning step and the saved file has no `threads` entry; the process
-  exited and saved the block and pinning results. Not investigated (the reply-threads step may be skipped by design).
-- Not taken from v0.1.10 and still missing: Qwen vision (this branch has its own), Ling 3.0, Inkling's GPU shared int8
-  cache (f638763 and e0ab6ef; they only matter with the GPU attention tier), and the two-machine tuning UI text.
-- The Bonsai Hadamard / Q2_0 work and the fork's own Inkling code exist only in the tag `custom-final` (on origin).
+- Qwen4 per-token logprobs differ from llama.cpp's although text is predicted as well (mean NLL above). Each block
+  matches when given llama.cpp's inputs; llama.cpp rounds the mixers' inputs to 8 bits, but imitating that did not
+  close the gap. Not fully explained.
+- Qwen4 leaves little RAM free at context 131072: about 5.5 GB after loading, 3.3 GB after image requests. A smaller
+  context in the launcher and `models.json` is the first thing to try if the machine pages.
+- Qwen4 images were checked on made-up pictures only, not against llama.cpp's answers or logits.
+- Qwen4 drafting (its in-file MTP block) is off: slower than plain writing when tried. Its hyper-connection mixing is
+  the largest single difference in per-token time from Ornith, a likely place to look for more speed.
+- Qwen3.5-format models (`models/qwen/chat.rs`) write an empty think block only on assistant turns after the last user
+  message, so older turns are rewritten and much of a chat is read again. Seen with Ornith (now removed); inferred
+  from token counts and the code, not confirmed with `TORC_CACHE_TRACE`. A fix was deferred by the user. Qwen4's format
+  (`chat4.rs`) keeps think blocks on every assistant turn, so it should not apply there (not measured).
+- Only Inkling and Qwen4 are tuned. Gemma 4 and gpt-oss tuning came with the cherry-picks but were not run.
+- Tune files are outside git: a new machine, a reinstall or a kernel change needs `torc-tune` again.
+- `torc-tune` printed no final summary line after the pinning step (both models); it exited and saved the block and
+  pinning results. The reply-threads step runs only where the fastest cores are fewer than the threads, so Qwen4's 12
+  reply threads are set in the launcher.
+- Not taken from v0.1.10: its Qwen vision (this branch has its own), Ling 3.0, Inkling's GPU shared int8 cache (f638763
+  and e0ab6ef), and the two-machine tuning UI text.
+- The Bonsai Hadamard / Q2_0 work and the fork's old Inkling code exist only in the tag `custom-final` (on origin).
 
 ## Verification
 
-- `cargo build --release --workspace --features torc-model/gpu` (2026-12-03): succeeded.
-- `cargo test --release -p torc-model --features gpu`: 100 passed, 0 failed, 8 ignored.
-- `torc-tune` on Inkling, and pinned against unpinned on fresh servers from a console and the router's way.
-- Router: reply limit tested against a mock backend; kill-on-close with a stand-in child; `/v1/models` read from a
-  second instance.
-- Not run: Clippy, `cargo fmt --check`, Ornith on the current build, and in JoltDesk the context display, images and
-  thinking levels through the router.
+Run on 2026-12-04 on the pushed code:
+
+- `cargo build --release --workspace --features torc-model/gpu`: succeeded.
+- `cargo test --release -p torc-model --features gpu --lib`: 102 passed, 0 failed, 8 ignored (library tests only).
+- `cargo fmt --check` and `cargo clippy --release -p torc-model --features gpu --all-targets -- -D warnings`: clean.
+- Qwen4: `torc check` and `check --against` the GGUF; perplexity against llama.cpp; chat, thinking off, a tool call and
+  its answer; standard bench (`tools/bench/torc-bench.js`) against Unsloth's llama.cpp; text and image requests through
+  the router.
+- Not run: the whole-workspace tests, Inkling on the current build, and anything in JoltDesk.
 
 ## Next Steps
 
-1. Restart the router, reconnect its API in JoltDesk, and check: used / remaining context, an image, the thinking
-   levels, a long file write, and that closing the router window leaves no `torc-server.exe`.
-2. Start and time Ornith on the GPU build; run `torc-tune` on it and compare with `TORC_PIN=1`.
-3. If more of v0.1.10 is wanted (Qwen vision, Ling 3.0), reconcile the two vision implementations first; the
+1. Start `Start Models one-port.bat`, reconnect JoltDesk, and check with Qwen4: used / remaining context, an image, the
+   thinking levels, a long file write, and that closing the router window leaves no `torc-server.exe`.
+2. Qwen4 speed: profile the hyper-connection mixing in a reply; look at why a batched verify pass is slow before trying
+   drafting again.
+3. Start Inkling once on the current build.
+4. If more of v0.1.10 is wanted (Qwen vision, Ling 3.0), reconcile the two vision implementations first; the
    conflicting files are listed in `.ai/PROJECT.md` under Pitfalls.
-4. The `custom-final` tag on GitHub holds Bonsai, NVFP4, idle unload and the old fork Inkling code.
 
 ## Additional Context
 

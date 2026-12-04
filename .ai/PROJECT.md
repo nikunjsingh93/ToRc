@@ -11,7 +11,7 @@ Upstream's README.md, GUIDE.md, SPEC.md, SWITCHES.md, AUTOTUNE.md and CONTRIBUTI
 
 This fork (https://github.com/nikunjsingh93/ToRc) runs ToRc as the local backend for JoltDesk on a Snapdragon X2 Elite
 Extreme laptop (Windows 11 ARM64, 48 GB). **The working branch is `codex/upstream-joltdesk`**: upstream v0.1.9 plus the
-JoltDesk features below, plus the Auto-tune commits cherry-picked from v0.1.10. It lives in a git worktree at
+JoltDesk features below, the Auto-tune commits cherry-picked from v0.1.10, and Qwen4-35B-A3B support. It lives in a git worktree at
 `target/upstream-v019/` inside the main checkout; the fork's `main` on GitHub is kept equal to it (fast-forwarded after each push), while the local `main` in the main checkout is stale (upstream v0.1.5).
 The earlier `custom` branch (own Inkling code, Ternary Bonsai/Hadamard, NVFP4) was deleted on 2026-12-02; see the
 HANDOFF for where it survives.
@@ -28,6 +28,8 @@ On top of upstream v0.1.9 (`ae9cd53`):
 - `6cc8381` `TORC_CACHE_TAIL` and `TORC_CACHE_TRACE`: reuse an earlier Qwen prompt checkpoint after tail edits.
 - Auto-tune from v0.1.10: `ce2d72a`, `629cf9d`, `bc88ac5`, `0c2dfbf`, `59296cb`, `25c9448`, `a10d21e`, `38735c7`
   (torc-tune drives Inkling 2, Gemma 4 and gpt-oss; Inkling reads the tuned block).
+- `aca0d51`, `04edab6` Qwen4-35B-A3B (arch `qwen4exp`): tokenizer rule, chat format, merged tensors, f32 router,
+  image input; router entry and launcher.
 
 Not taken from v0.1.10: its Qwen vision (this branch has its own, below), Ling 3.0, Inkling's GPU shared int8 cache,
 the new UI text for two-machine tuning.
@@ -44,6 +46,19 @@ the new UI text for two-machine tuning.
   start. An environment variable always wins over a tuned value.
 - Switches are read only through `kernels/src/switches.rs`; `model/tests/switches.rs` fails if SWITCHES.md and code differ.
 
+## Qwen4-35B-A3B
+
+- Same architecture name as Qwen3.8 Flash Next (`qwen4exp`). What Qwen4's files do differently: the tokenizer sends a
+  whole word that is a token as that token; `models/qwen/chat4.rs` writes its own template (reasoning effort in the
+  first system turn); several tensors are stored merged and split at load (`runtime/weights.rs`); the router is F32.
+- Images use the same `qwen3vl_merger` tower as Qwen3.5. Particular to hyper-connections: image rows enter the streams
+  as embeddings, the n-gram lookup hashes them as `ple.image_token_id`, and the QSA indexer takes the images' M-RoPE
+  positions.
+- To check a change against llama.cpp, compare perplexity on the same token ids (all-position logits from `torc-run
+  dump=` against a small program on llama.cpp's DLLs). Exact logprobs differ between the two engines even when both
+  are right, so they are a poor test. Use a text past 2,048 tokens too, or sparse attention is never exercised.
+- Source files used: `unsloth/Qwen4-35B-A3B-GGUF`, UD-Q4_K_M and `mmproj-F16.gguf`.
+
 ## One-port router
 
 JoltDesk reaches the models through one local router. Its files are in `tools/one-port/`; what it does and how to set
@@ -53,9 +68,9 @@ it up on a new PC is in [ROUTER.md](ROUTER.md).
 
 Run from `target/upstream-v019` (PowerShell, `%USERPROFILE%\.cargo\bin` on PATH):
 
-- Build (what the launchers run): `cargo build --release --bins -p torc-model`
-  (output `target\release\torc-server.exe`, `torc-tune.exe`). CI and releases also use `--features torc-model/gpu`.
-- Tests: `cargo test --release -p torc-model` (last result: 100 passed, 8 ignored).
+- Build (what the launchers run): `cargo build --release --workspace --features torc-model/gpu`
+  (output `target\release\torc-server.exe`, `torc-tune.exe`). Without the feature the GPU tier is left out.
+- Tests: `cargo test --release -p torc-model --features gpu --lib` (last result: 102 passed, 8 ignored).
 - Format: `cargo fmt --all`; CI runs `cargo fmt --all -- --check`, Clippy `-D warnings`, and fails any comment line over
   120 bytes.
 - Tune a model: `torc-tune <model.torc> auto <ctx>` (ten minutes to most of an hour; keep the machine idle).
@@ -65,7 +80,8 @@ Run from `target/upstream-v019` (PowerShell, `%USERPROFILE%\.cargo\bin` on PATH)
 
 - Cherry-pick, do not merge, upstream releases while this branch carries its own vision code: the v0.1.10 merge conflicted in
   eight files (below). Take release changes that matter for speed, one commit at a time.
-- Every fork addition stays off by default behind a documented switch (upstream's CONTRIBUTING rule).
+- Every fork addition stays off by default behind a documented switch (upstream's CONTRIBUTING rule); support for
+  a new model's files is not a switch.
 - Docs: upstream's `AGENTS.md` is kept as written; the fork's own section is the last one.
 - qwen4exp: a router stored in F32 (Qwen4) is multiplied in f32; a BF16 one (Flash Next) is left as it was. Drafting
   stays off for the architecture: a batched verify pass costs more than its accepted drafts save.
@@ -78,6 +94,7 @@ Run from `target/upstream-v019` (PowerShell, `%USERPROFILE%\.cargo\bin` on PATH)
 - Tune files are per machine and not in git; a new machine or a kernel change needs a new tune.
 - Benchmarks here are noisy; compare variants in interleaved runs (A B B A), never one run each.
 - One server and one model in RAM at a time on this 48 GB laptop; the one-port router swaps them.
+- A launcher that sets `TORC_DECODE_THREADS` wins over a tuned value; measure again before copying it to a new model.
 - PowerShell 5.1 adds a BOM when piping text to native commands; write scripts to files.
 - Do not put keys or passwords in these files.
 
