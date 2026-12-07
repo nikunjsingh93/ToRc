@@ -8,8 +8,16 @@ Linux x86 and AddressSanitizer failed to compile while Windows ARM passed. The f
 The Windows x86 workspace tests, direct dot-product regression test and clippy, ARM gnullvm cross-target clippy, and
 the prompt-cache checkpoint unit test passed locally. Desktop clippy could not run locally because ARM clang was not
 available. The ARM hyper-connection matrix test now takes the shared pool's test lock: the pool supports one caller,
-and the parallel test harness otherwise can abort when this test overlaps another pool user. Check Actions for final
-cross-platform results.
+and the parallel test harness otherwise can abort when this test overlaps another pool user. The native ARM model
+tests passed with the normal parallel harness (144 passed, 8 ignored). Both CI runs for commit `f064828` completed
+successfully, including Windows, Windows ARM, Linux, desktop builds and AddressSanitizer:
+https://github.com/nikunjsingh93/ToRc/actions/runs/47936829381 (main),
+https://github.com/nikunjsingh93/ToRc/actions/runs/47936830392 (working branch).
+
+Qwen currently clears conversation checkpoints whenever a request contains pictures: image placeholder token IDs do
+not identify the picture contents. A saved system prefix may still be reused, explaining JoltDesk's roughly 2k cached
+tokens after screenshots. Text-only browser results do not inherently force a reset; earlier prompt changes can also
+reduce the exact reusable prefix. Keep image identity and cache correctness in mind when changing this behavior.
 
 ## Update: JoltDesk prompt-cache checkpoints
 
