@@ -46,11 +46,12 @@ installer; remove the line on a machine without a Snapdragon NPU.
    each (model files are not in git):
 
        .\target\release\torc.exe convert-gguf <model.gguf> <name.torc>
+       .\target\release\torc.exe check <name.torc>
        .\target\release\torc.exe check <name.torc> --against <model.gguf>
 
    File names the launchers expect: `Inkling-2-Mini-IQ4_NL.torc` (from `ggml-org/Inkling-2-Mini-GGUF`, IQ4_NL) with
    `mmproj-F16.gguf` (where it was downloaded from is not recorded; ggml-org's repo lists BF16 and Q8_0 projectors);
-   `Qwen4-35B-A3B-UD-Q4_K_M.torc` (from `unsloth/Qwen4-35B-A3B-GGUF`, UD-Q4_K_M, split: name the first part) with that
+   `Qwen4-35B-A3B-UD-Q4_K_M-v0.1.12.torc` (from `unsloth/Qwen4-35B-A3B-GGUF`, UD-Q4_K_M, split: name the first part) with that
    repo's `mmproj-F16.gguf`, renamed `mmproj-Qwen4-35B-A3B-F16.gguf`. Edit the `.bat` if a name differs.
 
 4. Copy the router files:

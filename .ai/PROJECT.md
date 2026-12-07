@@ -17,7 +17,7 @@ HANDOFF for where it survives.
 
 ## Branch contents (verified from git history)
 
-On top of upstream v0.1.9 (`ae9cd53`):
+The fork additions began on upstream v0.1.9 (`ae9cd53`); they were ported onto v0.1.12 in merge `928ba96`:
 
 - `31964c9` JoltDesk features, all opt-in: `TORC_PROMPT_PROGRESS` (llama.cpp-style `prompt_progress` events),
   `TORC_INKLING_STREAM_CALLS` / `TORC_QWEN_STREAM_CALLS` (tool-call arguments streamed while written),
@@ -30,16 +30,15 @@ On top of upstream v0.1.9 (`ae9cd53`):
 - `aca0d51`, `04edab6` Qwen4-35B-A3B (arch `qwen4exp`): tokenizer rule, chat format, merged tensors, f32 router,
   image input; router entry and launcher.
 
-Not taken from v0.1.10: its Qwen vision (this branch has its own, below), Ling 3.0, Inkling's GPU shared int8 cache,
-the new UI text for two-machine tuning.
+The v0.1.12 merge includes upstream Qwen vision, Ling 3.0, Inkling GPU shared int8 cache and two-machine tuning UI.
 
 ## Structure and architecture
 
 - Rust 2024, Cargo workspace `hwscan`, `format`, `kernels`, `model`; the desktop app (`desktop/`, `ui/`) is not built here.
 - `model/src/bin/torc-server.rs` the server; `model/src/chat/` request parsing and stream writers for the three APIs;
   `model/src/models/<family>/` one engine per family (qwen, inkling, gemma, gptoss, glm, lfm2, ernie, moonlight).
-- Vision on this branch is its own code: `models/qwen/vision.rs` (about 1,000 lines) and `models/inkling/vision.rs`.
-  Upstream's v0.1.10 vision is a different layout (`model/src/vision/`); the two collide (see Pitfalls).
+- Qwen uses upstream `model/src/vision/` with Qwen4 hyper-connection image, M-RoPE and n-gram handling. Inkling uses
+  `models/inkling/vision.rs` and `legacy_vision.rs`. Image-bearing Qwen requests clear prior prompt checkpoints.
 - `model/src/runtime/tune.rs` and `torc-tune` measure per-model settings (prompt block size, pinning, reply threads)
   and store them per machine and model in `%LOCALAPPDATA%\torc\tune\<machine>\<model>.json`; the server reads them at
   start. An environment variable always wins over a tuned value.
@@ -48,8 +47,8 @@ the new UI text for two-machine tuning.
 ## Qwen4-35B-A3B
 
 - Same architecture name as Qwen3.8 Flash Next (`qwen4exp`). What Qwen4's files do differently: the tokenizer sends a
-  whole word that is a token as that token; `models/qwen/chat4.rs` writes its own template (reasoning effort in the
-  first system turn); several tensors are stored merged and split at load (`runtime/weights.rs`); the router is F32.
+  whole word that is a token as that token; `models/qwen/chat.rs::prompt4` writes the release template; the converter
+  splits fused GGUF tensors, and the router is F32.
 - Images use the same `qwen3vl_merger` tower as Qwen3.5. Particular to hyper-connections: image rows enter the streams
   as embeddings, the n-gram lookup hashes them as `ple.image_token_id`, and the QSA indexer takes the images' M-RoPE
   positions.
@@ -69,7 +68,7 @@ Run from `target/upstream-v019` (PowerShell, `%USERPROFILE%\.cargo\bin` on PATH)
 
 - Build (what the launchers run): `cargo build --release --workspace --features torc-model/gpu`
   (output `target\release\torc-server.exe`, `torc-tune.exe`). Without the feature the GPU tier is left out.
-- Tests: `cargo test --release -p torc-model --features gpu --lib` (last result: 102 passed, 8 ignored).
+- Tests: `cargo test --release --workspace -- --test-threads=1` passed on 2026-12-07 (localhost access required).
 - Format: `cargo fmt --all`; CI runs `cargo fmt --all -- --check`, Clippy `-D warnings`, and fails any comment line over
   120 bytes.
 - Tune a model: `torc-tune <model.torc> auto <ctx>` (ten minutes to most of an hour; keep the machine idle).
@@ -77,8 +76,7 @@ Run from `target/upstream-v019` (PowerShell, `%USERPROFILE%\.cargo\bin` on PATH)
 
 ## Decisions
 
-- Historical decision before v0.1.12: cherry-pick upstream releases while this branch carried its own vision code: the v0.1.10 merge conflicted in
-  eight files (below). Take release changes that matter for speed, one commit at a time.
+- Use upstream v0.1.12 as the base and port the fork additions on top; test both model families after merges.
 - Every fork addition stays off by default behind a documented switch (upstream's CONTRIBUTING rule); support for
   a new model's files is not a switch.
 - Docs: upstream's `AGENTS.md` is kept as written; the fork's own section is the last one.
@@ -87,9 +85,7 @@ Run from `target/upstream-v019` (PowerShell, `%USERPROFILE%\.cargo\bin` on PATH)
 
 ## Pitfalls
 
-- A full merge of upstream `v0.1.10` conflicts in `torc-server.rs`, `chat/api/anthropic.rs`, `chat/format.rs`,
-  `layers/attn.rs`, `inkling/serve.rs` and `qwen/{chat,forward,serve}.rs`, all where the two vision implementations
-  meet (`vision::rope_slot` against upstream's `rope_pos`, `vision::expand` against `apply_images`).
+- Upstream and fork changes overlap in chat, vision and server paths. Preserve upstream fixes while testing the fork's Qwen4 and Inkling image paths, progress, tool streaming, reasoning limits and checkpoints.
 - Tune files are per machine and not in git; a new machine or a kernel change needs a new tune.
 - Benchmarks here are noisy; compare variants in interleaved runs (A B B A), never one run each.
 - One server and one model in RAM at a time on this 48 GB laptop; the one-port router swaps them.

@@ -6,18 +6,21 @@ The active worktree combines upstream v0.1.12 with JoltDesk progress, streamed t
 
 The Qwen4 launcher now uses `Qwen4-35B-A3B-UD-Q4_K_M-v0.1.12.torc`; both integrity checks passed and the prior conversion was deleted. The GPU-feature workspace build and release tests passed. Local text, red/blue image, streamed tool call, progress, and three-token reasoning-budget requests were checked for Qwen4; Inkling text, image, streaming, and budget requests were also checked. The Qwen4 launcher was checked with its NPU settings and 128k context.
 
+The one-port router was verified end to end with Qwen4 after the launcher update. The final A B B A comparison of the
+upstream mixer versus a paired-row experiment measured median write speeds of 24.05 and 23.55 tokens/s respectively;
+the experiment was reverted, so the router retains the faster tested upstream kernel.
+
 The 8 GiB-cache CPU short-prompt benchmark measured the integrated server at 24.0 and 23.9 write tokens/s; prior branch batches measured 17.3, 17.6, 17.9 and 16.4. These few noisy measurements are indicative only. Upstream release mixer changes were used; no separate new mixer kernel was implemented.
 
 ## Last Updated
 
-- Date: 2026-12-04
-- Agent: Claude Code (Sonnet 5.5)
+- Date: 2026-12-07
+- Agent: Codex
 
 ## Current State
 
-`codex/upstream-joltdesk` (worktree `target/upstream-v019`) is upstream v0.1.9 plus the JoltDesk features, the v0.1.10
-Auto-tune commits and Qwen4-35B-A3B support with images (`aca0d51`, `04edab6`). Pushed to `origin`, with the fork's
-`main` fast-forwarded to match.
+`codex/upstream-joltdesk` (worktree `target/upstream-v019`) combines upstream v0.1.12 and the local JoltDesk,
+Qwen4 and Inkling additions. The current merge is `928ba96`; see the update above.
 
 On this machine the one-port router (port 8080, `.ai/ROUTER.md`; started by `Documents\Models\Start Models
 one-port.bat`) serves:
@@ -29,9 +32,9 @@ one-port.bat`) serves:
 | `qwen3.8-flash-next` | llama.cpp | 8086 | 65536 | images; not part of this repo (only in the running `models.json`) |
 
 The ToRc launchers run `target\upstream-v019\target\release\torc-server.exe`, last built with
-`cargo build --release --workspace --features torc-model/gpu` (2026-12-04, with the image changes).
+`cargo build --release --workspace --features torc-model/gpu` (2026-12-07).
 
-## Recently Completed
+## Earlier history through December 4
 
 - (2026-12-04) Disk cleanup, each deletion confirmed by the user, about 72 GB in all: both Ornith folders (below), the
   GenieX download of Inkling-2-Mini (the original GGUF, so reconverting needs a new download), an Ornith IQ2_XXS left
@@ -139,13 +142,12 @@ None in the tree. JoltDesk has not yet been tried against the new router list (s
 - `torc-tune` printed no final summary line after the pinning step (both models); it exited and saved the block and
   pinning results. The reply-threads step runs only where the fastest cores are fewer than the threads, so Qwen4's 12
   reply threads are set in the launcher.
-- Not taken from v0.1.10: its Qwen vision (this branch has its own), Ling 3.0, Inkling's GPU shared int8 cache (f638763
-  and e0ab6ef), and the two-machine tuning UI text.
+- As of v0.1.12, upstream Qwen vision, Ling 3.0, Inkling GPU shared int8 cache and the two-machine tuning UI are included.
 - The Bonsai Hadamard / Q2_0 work and the fork's old Inkling code exist only in the tag `custom-final` (on origin).
 
 ## Verification
 
-Run on 2026-12-04 on the pushed code:
+Historical checks on 2026-12-04 (the 2026-12-07 checks are in the update above):
 
 - `cargo build --release --workspace --features torc-model/gpu`: succeeded.
 - `cargo test --release -p torc-model --features gpu --lib`: 102 passed, 0 failed, 8 ignored (library tests only).
@@ -157,13 +159,9 @@ Run on 2026-12-04 on the pushed code:
 
 ## Next Steps
 
-1. Start `Start Models one-port.bat`, reconnect JoltDesk, and check with Qwen4: used / remaining context, an image, the
-   thinking levels, a long file write, and that closing the router window leaves no `torc-server.exe`.
-2. Qwen4 speed: profile the hyper-connection mixing in a reply; look at why a batched verify pass is slow before trying
-   drafting again.
-3. Start Inkling once on the current build.
-4. If more of v0.1.10 is wanted (Qwen vision, Ling 3.0), reconcile the two vision implementations first; the
-   conflicting files are listed in `.ai/PROJECT.md` under Pitfalls.
+1. Reconnect JoltDesk and verify context reporting, an image, reasoning levels and a long file write through the router.
+2. Retune if needed on the new build; compare settings with alternating warm server benchmarks.
+3. Qwen4 image checks covered red/blue fixtures but not long image prompts or parity with llama.cpp.
 
 ## Additional Context
 
