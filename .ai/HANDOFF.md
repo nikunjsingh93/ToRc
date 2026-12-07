@@ -1,5 +1,14 @@
 # Development Handoff
 
+## Update: cross-platform CI repair
+
+The v0.1.12 merge left Inkling vision's non-ARM `dot4x4` fallback referring to `kops` without an import. Windows x86,
+Linux x86 and AddressSanitizer failed to compile while Windows ARM passed. The fallback now calls
+`kernels::ops::dot_f32` directly. A pre-existing overlong comment in `torc-server.rs` was shortened for Windows CI.
+The Windows x86 workspace tests, direct dot-product regression test and clippy, ARM gnullvm cross-target clippy, and
+the prompt-cache checkpoint unit test passed locally. Desktop clippy could not run locally because ARM clang was not
+available. Check the pushed Actions jobs for final Linux, sanitizer and desktop results.
+
 ## Update: JoltDesk prompt-cache checkpoints
 
 JoltDesk appends `<bolt_permission_state>` only to the latest outgoing message; it disappears from that message on the

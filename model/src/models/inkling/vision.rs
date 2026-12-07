@@ -44,7 +44,7 @@ fn dot4x4(a: [&[f32]; 4], b: [&[f32]; 4], len: usize) -> [[f32; 4]; 4] {
         core::array::from_fn(|r| core::array::from_fn(|c| vaddvq_f32(acc[r][c])))
     }
     #[cfg(not(target_arch = "aarch64"))]
-    core::array::from_fn(|r| core::array::from_fn(|c| kops::dot_f32(&a[r][..len], &b[c][..len])))
+    core::array::from_fn(|r| core::array::from_fn(|c| kernels::ops::dot_f32(&a[r][..len], &b[c][..len])))
 }
 
 struct Block {
@@ -474,6 +474,19 @@ impl Tower {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dot4x4_matches_scalar_products() {
+        let a: [[f32; 8]; 4] = std::array::from_fn(|r| std::array::from_fn(|i| (r * 8 + i) as f32 - 9.0));
+        let b: [[f32; 8]; 4] = std::array::from_fn(|r| std::array::from_fn(|i| (r + 2 * i) as f32 - 5.0));
+        let out = dot4x4(a.each_ref().map(|v| &v[..]), b.each_ref().map(|v| &v[..]), 8);
+        for r in 0..4 {
+            for c in 0..4 {
+                let want: f32 = a[r].iter().zip(&b[c]).map(|(x, y)| x * y).sum();
+                assert_eq!(out[r][c], want, "row {r}, column {c}");
+            }
+        }
+    }
 
     #[test]
     fn gelu_erf_matches_known_values() {

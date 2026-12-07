@@ -85,6 +85,7 @@ Run from `target/upstream-v019` (PowerShell, `%USERPROFILE%\.cargo\bin` on PATH)
 
 ## Pitfalls
 
+- Inkling vision has separate ARM and non-ARM paths: after changes, run x86 checks as well as ARM checks.
 - Upstream and fork changes overlap in chat, vision and server paths. Preserve upstream fixes while testing the fork's Qwen4 and Inkling image paths, progress, tool streaming, reasoning limits and checkpoints.
 - Tune files are per machine and not in git; a new machine or a kernel change needs a new tune.
 - Benchmarks here are noisy; compare variants in interleaved runs (A B B A), never one run each.

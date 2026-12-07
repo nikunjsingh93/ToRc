@@ -647,8 +647,7 @@ impl Serve for Noted<'_> {
                 if !t.is_empty() {
                     state().decoded += 1;
                     if model::status::note_token() {
-                        // the first token of a reply: the prompt is read, and the interval that matters from here is the
-                        // writing of the answer
+                        // The prompt is read at the first reply token; measure the answer from here.
                         model::status::read_end();
                     }
                     if opening.len() < 4 * model::status::SNIPPET && !reasoning {
