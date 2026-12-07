@@ -725,8 +725,22 @@ impl Engine {
         // there, for a next request that changes the last turns
         let tail = crate::switches::num::<usize>("TORC_CACHE_TAIL")
             .filter(|&n| n > 0 && !self.m.piped())
-            .and_then(|n| cut.checked_sub(n))
-            .filter(|&p| p > sys && p > start && st.as_ref().is_none_or(|s| p > s.len()));
+            .and_then(|n| {
+                // Match tokens rather than assuming tokenization ends at a byte boundary; BPE may merge across it.
+                let before_note = if self.pictures.is_empty() {
+                    crate::chat::format::transient_note_offset(base).and_then(|offset| {
+                        let prefix: Vec<u32> =
+                            self.tok.bos().into_iter().chain(self.tok.encode(&base[..offset], true).ok()?).collect();
+                        Some(prefix.iter().zip(&bt).take_while(|(a, b)| a == b).count().saturating_sub(2))
+                    })
+                } else {
+                    None
+                };
+                before_note.or_else(|| cut.checked_sub(n))
+            })
+            .filter(|&p| p > sys && p > start && p < cut && st.as_ref().is_none_or(|s| p > s.len()));
+        // The extra prefix encoding is only for choosing a checkpoint, not an additional prompt.
+        let _ = self.tok.take_dropped();
         let mut segs = vec![];
         let mut a = start;
         for b in [Some(sys).filter(|&p| p > start), tail, Some(cut), Some(last)].into_iter().flatten() {
@@ -1694,5 +1708,21 @@ mod readers {
             tc.feed(s, &mut calls);
             tc.finish(&mut calls);
         }
+    }
+}
+
+#[cfg(test)]
+mod transient_checkpoint_tests {
+    use crate::chat::format::transient_note_offset;
+
+    #[test]
+    fn finds_only_a_complete_latest_permission_note() {
+        assert_eq!(transient_note_offset("plain text"), None);
+        assert_eq!(transient_note_offset("<bolt_permission_state>unfinished"), None);
+        let p = "history <bolt_permission_state>old</bolt_permission_state> new <bolt_permission_state>now</bolt_permission_state>";
+        let at = transient_note_offset(p).unwrap();
+        assert_eq!(&p[at..], "<bolt_permission_state>now</bolt_permission_state>");
+        let p = "user text\n\n<bolt_permission_state>now</bolt_permission_state>";
+        assert_eq!(&p[..transient_note_offset(p).unwrap()], "user text");
     }
 }

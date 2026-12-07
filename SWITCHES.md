@@ -76,14 +76,14 @@ The switches are read once, when the program starts, so changing one means start
 | Switch | Kind | What it does |
 |---|---|---|
 | `TORC_CACHE_MB` | setting | expert cache budget (`0` off; a size streams the experts through a cache of that size, even for a file that fits; by default on when the file does not fit in memory) |
-| `TORC_INK_CACHE_CHECKPOINTS` | setting | retain local Inkling prompt checkpoints (off) |
+| `TORC_INK_CACHE_CHECKPOINTS` | setting | retain local Inkling prompt checkpoints, including before JoltDesk permission notes (off) |
 | `TORC_THINK_BUDGETS`, `TORC_THINK_LOW`, `TORC_THINK_MEDIUM` | setting | limit Inkling and Qwen reasoning blocks (off) |
 | `TORC_PROMPT_PROGRESS` | setting | stream prompt counts for Inkling and Qwen chat completions (off) |
 | `TORC_QWEN_STREAM_CALLS` | setting | stream Qwen tool arguments during generation (off) |
 | `TORC_INKLING_STREAM_CALLS` | setting | stream Inkling tool arguments during generation (off) |
 | `TORC_TEST_IMAGE`, `TORC_VISION_OUT`, `TORC_VISION_PROF` | development | Inkling vision debugging and fixture output |
 | `TORC_VISION_TOKENS` | setting | Inkling vision image token limit |
-| `TORC_CACHE_TAIL` | setting | one-machine Qwen: retain a checkpoint this many tokens before the prompt end |
+| `TORC_CACHE_TAIL` | setting | one-machine Qwen: retain a checkpoint this many tokens before the prompt end, or before JoltDesk permission notes |
 | `TORC_CACHE_TRACE` | development | log Qwen prompt-cache candidates and the selected source |
 | `TORC_MAPLESS` | setting | `0` keeps the model file mapped while the expert cache streams from it. By default the load copies the other tensors out and drops the mapping, because Windows slows every read of a file that is still mapped. A shard (`<model>.layers`) and `TORC_NPU=pure` keep the mapping. A mapless load doesn't warm the model first (`TORC_WARM` is ignored) |
 | `TORC_ROW_CACHE` | setting | after a mapless load, how many rows of Flash Next's n-gram table are kept in memory once read from the file (default 1048576) |

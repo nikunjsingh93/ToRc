@@ -88,6 +88,11 @@ Run from `target/upstream-v019` (PowerShell, `%USERPROFILE%\.cargo\bin` on PATH)
 - Upstream and fork changes overlap in chat, vision and server paths. Preserve upstream fixes while testing the fork's Qwen4 and Inkling image paths, progress, tool streaming, reasoning limits and checkpoints.
 - Tune files are per machine and not in git; a new machine or a kernel change needs a new tune.
 - Benchmarks here are noisy; compare variants in interleaved runs (A B B A), never one run each.
+- Whenever changing ToRc, check prompt-cache reuse for affected models and fix regressions. Test growing conversations
+  and tool-result turns when prompts, tools, serving or the router change; keep permission changes correct.
+- JoltDesk appends `<bolt_permission_state>` only to the outgoing last message; it disappears from that message on
+  the next turn. Qwen with `TORC_CACHE_TAIL` and Inkling with `TORC_INK_CACHE_CHECKPOINTS` save before the note,
+  backing up two tokens at the boundary and verifying the exact prefix before reuse. Flash Next uses llama.cpp.
 - One server and one model in RAM at a time on this 48 GB laptop; the one-port router swaps them.
 - A launcher that sets `TORC_DECODE_THREADS` wins over a tuned value; measure again before copying it to a new model.
 - PowerShell 5.1 adds a BOM when piping text to native commands; write scripts to files.

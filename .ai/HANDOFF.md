@@ -1,5 +1,18 @@
 # Development Handoff
 
+## Update: JoltDesk prompt-cache checkpoints
+
+JoltDesk appends `<bolt_permission_state>` only to the latest outgoing message; it disappears from that message on the
+next turn. Qwen and Inkling now save a checkpoint just before the note when their existing checkpoint switches are on,
+with a two-token boundary margin and normal exact-prefix validation. No special checkpoint is taken for image prompts.
+The installed GPU-feature server was rebuilt, and the one-port router was restarted in the background.
+
+A synthetic tool-call/result sequence reused 1,004, 1,045 and 1,067 tokens on Qwen4, and 938, 977 and 994 on Inkling;
+previous Inkling results stayed at 512. Flash Next's configured llama.cpp backend reused 1,095, 1,095 and 1,165 tokens
+on the same sequence without a ToRc change. Qwen's actual NPU/GPU 128k launcher was also checked through the router.
+The model library tests passed: 143 passed, 8 ignored. Verify the improvement in the user's real JoltDesk chat; changes
+in tools, permissions, images or earlier message text can still require rereading part of the prompt.
+
 ## Update: upstream v0.1.12 integration
 
 The active worktree combines upstream v0.1.12 with JoltDesk progress, streamed tool calls, thinking budgets, Qwen tail checkpoints and Inkling checkpoint/vision support. Qwen4 uses upstream vision with image embedding, mRoPE and n-gram handling for hyper-connections. A new image invalidates prompt checkpoints because pad token IDs do not identify image contents.
@@ -159,6 +172,7 @@ Historical checks on 2026-12-04 (the 2026-12-07 checks are in the update above):
 
 ## Next Steps
 
+- Standing user preference: whenever changing ToRc, check and fix prompt-cache regressions for affected models.
 1. Reconnect JoltDesk and verify context reporting, an image, reasoning levels and a long file write through the router.
 2. Retune if needed on the new build; compare settings with alternating warm server benchmarks.
 3. Qwen4 image checks covered red/blue fixtures but not long image prompts or parity with llama.cpp.

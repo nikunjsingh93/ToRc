@@ -184,7 +184,8 @@ impl Serve for Engine {
         on_call: &mut dyn FnMut(CallPiece) -> bool,
         mut progress: Option<&mut crate::serve::PromptProgress<'_>>,
     ) -> format::Result<Reply> {
-        let mut ids = self.tok.encode(&prompt(c, &self.tok), true)?;
+        let prompt = prompt(c, &self.tok);
+        let mut ids = self.tok.encode(&prompt, true)?;
         let images = crate::legacy_vision::images_of(&c.msgs)?;
         if !images.is_empty() {
             let (tower, pad) =
@@ -195,6 +196,21 @@ impl Serve for Engine {
                 .collect::<format::Result<Vec<_>>>()?;
             ids = crate::legacy_vision::expand(&ids, *pad, &rows)?;
         }
+        // The last permission note is not replayed in the next request. Save a convolution state before it so a
+        // later turn can retain the rest of the conversation instead of falling back to an older block boundary.
+        let note_checkpoint = if self.cache_checkpoints && images.is_empty() {
+            crate::chat::format::transient_note_offset(&prompt)
+                .and_then(|offset| {
+                    self.tok
+                        .encode(&prompt[..offset], true)
+                        .ok()
+                        .map(|prefix| prefix.iter().zip(&ids).take_while(|(a, b)| a == b).count().saturating_sub(2))
+                })
+                .filter(|&p| p > 0 && p < ids.len())
+        } else {
+            None
+        };
+        let _ = self.tok.take_dropped();
         if ids.is_empty() {
             return Err(format::Error("the prompt could not be tokenized".into()));
         }
@@ -229,7 +245,10 @@ impl Serve for Engine {
         while p0 < ids.len() && !recovered {
             // Keep a mark before the last row too, so an identical request can refresh its logits.
             let end = if self.cache_checkpoints && p0 + 1 < ids.len() { ids.len() - 1 } else { ids.len() };
-            let p1 = (p0 + self.block).min(end);
+            let mut p1 = (p0 + self.block).min(end);
+            if let Some(checkpoint) = note_checkpoint.filter(|&p| p0 < p && p < p1) {
+                p1 = checkpoint;
+            }
             // Only the last block needs logits.
             let ids_b = ids[p0..p1].to_vec();
             if let Err(e) = self.fwd(&ids_b, p0 as u32, if p1 == ids.len() { Some(&mut last) } else { None }) {

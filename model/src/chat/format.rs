@@ -4,6 +4,14 @@
 
 use serde_json::{Map, Value};
 
+/// JoltDesk adds this current-permissions note only to the final outgoing message. On the next turn it is absent
+/// from that earlier message, so a checkpoint before the note can be reused without caching the temporary text.
+pub fn transient_note_offset(prompt: &str) -> Option<usize> {
+    let end = prompt.rfind("</bolt_permission_state>")?;
+    let start = prompt[..end].rfind("<bolt_permission_state>")?;
+    Some(prompt[..start].trim_end_matches(['\n', '\r']).len())
+}
+
 /// A message's text: its content, or the text parts of it.
 pub fn text_of(m: &Value) -> String {
     content_text(&m["content"])
