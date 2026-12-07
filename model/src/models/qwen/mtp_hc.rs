@@ -190,13 +190,13 @@ impl MtpHc {
         let mut xq = Q8::new(n * nb);
         for part in 0..2 {
             hc_mix(ow, h, &self.mix.mix[part], &res, 0, n, &mut xn, &mut self.bufs);
-            prep(dm, &mut xn, xq.view_mut(), n, true);
+            prep(dm, &mut xn, xq.view_mut(), n);
             x.fill(0.0);
             if part == 1 {
                 moe_tokens(ow, &self.moe, &xn, xq.view(), &mut x, n)?;
             } else {
                 qsa_prepare_mtp(ow, h, &self.attn, &mut self.kv, &xn, n, pos0);
-                attn_block(ow, h, &self.attn, eng, &mut self.kv, pos0, &xn, xq.view(), &mut x, n)?;
+                attn_block(ow, h, &self.attn, eng, &mut self.kv, pos0, None, &xn, xq.view(), &mut x, n)?;
             }
             combine(h, &mut res, &x, &self.bufs.inj, n);
         }

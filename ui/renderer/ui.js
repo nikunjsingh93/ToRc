@@ -31,6 +31,8 @@ const S = {
   toolfunnel: '', // the installed version
   toolfunnelLatest: '', // the version npm has, once asked
   files: [], // attached and not yet sent: { name, text }
+  images: [], // pictures attached and not yet sent: { name, path, url }
+  vision: false, // the loaded engine reads pictures (the Vision tick, and a vision file it could read)
   onJobLine: null, // the open job sheet's sink for what the job prints
   log: [], // what the engine and the tool servers have printed
 };

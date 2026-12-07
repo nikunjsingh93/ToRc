@@ -129,6 +129,11 @@ fn fast_on() -> bool {
     *ON
 }
 
+pub(crate) use fast::{drafter_dots, drafter_quantize};
+
+/// The widest head `fast_dots` allows (fast::HD_MAX).
+pub(crate) const FAST_HD_MAX: usize = fast::HD_MAX;
+
 /// Whether fast::scores takes this cache and head width: int8 keys, and a head of at most 256 numbers in whole
 /// sixteens (so a score's integer sum stays inside 32 bits: 256 x 127 x 32767 is under 2^31).
 fn fast_fits(kv: &KvCache, hd: usize) -> bool {
@@ -192,6 +197,76 @@ mod fast {
     #[cfg_attr(any(target_arch = "aarch64", target_arch = "x86_64"), allow(dead_code))]
     pub(super) fn dots_portable<const NS: usize>(k: &[i8], q: &[[i16; HD_MAX]; NS], hd: usize) -> [i32; NS] {
         std::array::from_fn(|s| k[..hd].iter().zip(&q[s][..hd]).map(|(&a, &b)| a as i32 * b as i32).sum())
+    }
+
+    /// fast::quantize for the drafter (dflash.rs): a query row to sixteen bits, returning its step.
+    pub(crate) fn drafter_quantize(q: &[f32], out: &mut [i16]) -> f32 {
+        quantize(q, out)
+    }
+
+    /// The per-row integer sums of `scores` over a caller-owned block of int8 key rows: the DFlash drafter keeps
+    /// its own cache in this same int8-plus-per-head-scale shape (dflash.rs), and its scores must be `scores`' bits
+    /// on the same numbers, so this is the same dispatch without the KvCache around it. Row t of the cache starts
+    /// at k[t * hd..]; sums[t] gets its NS integer sums.
+    pub(crate) fn drafter_dots<const NS: usize>(
+        k: &[i8],
+        n: usize,
+        q16: &[[i16; HD_MAX]; NS],
+        hd: usize,
+        sums: &mut [[i32; NS]],
+    ) {
+        assert!(hd <= HD_MAX && hd.is_multiple_of(16) && k.len() >= n * hd && sums.len() >= n);
+        #[cfg(target_arch = "x86_64")]
+        {
+            static KIND: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| {
+                if std::arch::is_x86_feature_detected!("avxvnni") {
+                    1
+                } else if std::arch::is_x86_feature_detected!("avx512vnni")
+                    && std::arch::is_x86_feature_detected!("avx512vl")
+                {
+                    2
+                } else if std::arch::is_x86_feature_detected!("avx2") {
+                    0
+                } else {
+                    3
+                }
+            });
+            if *KIND < 3 {
+                for t in 0..n {
+                    // SAFETY: hd is whole sixteens at most HD_MAX and the row and every query hold hd of them
+                    // (checked), as in scores
+                    sums[t] = unsafe {
+                        match *KIND {
+                            1 => x86::dots_vnni::<NS>(k[t * hd..].as_ptr(), q16, hd),
+                            2 => x86::dots_vnni512::<NS>(k[t * hd..].as_ptr(), q16, hd),
+                            _ => x86::dots_avx2::<NS>(k[t * hd..].as_ptr(), q16, hd),
+                        }
+                    };
+                }
+                return;
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            static OK: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+                std::arch::is_aarch64_feature_detected!("dotprod") && std::arch::is_aarch64_feature_detected!("i8mm")
+            });
+            if *OK {
+                let (mut hi, mut lo) = ([[0i8; HD_MAX]; NS], [[0u8; HD_MAX]; NS]);
+                for s in 0..NS {
+                    arm::split(&q16[s], &mut hi[s], &mut lo[s]);
+                }
+                for t in 0..n {
+                    // SAFETY: as in scores' ARM branch, hd checked above
+                    sums[t] = unsafe { arm::dots::<NS>(k[t * hd..].as_ptr(), &hi, &lo, hd) };
+                }
+                return;
+            }
+        }
+        #[allow(unreachable_code)]
+        for t in 0..n {
+            sums[t] = dots_portable::<NS>(&k[t * hd..], q16, hd);
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -677,6 +752,23 @@ fn gather_on() -> bool {
     *ON
 }
 
+/// The gather for a prompt block's tokens too (Fattn::item): on unless TORC_QSA_GATHER_BLOCK=0 (or the gather is off).
+#[cfg(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))]
+fn gather_block_on() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| !crate::switches::is("TORC_QSA_GATHER_BLOCK", "0"));
+    #[cfg(test)]
+    if TEST_DENSE.load(Ordering::Relaxed) {
+        return false;
+    }
+    *ON
+}
+
+/// Tests only: keep prompt blocks on the dense path (the reference the gather is compared with), set while holding
+/// pool::one_caller, which every test that runs attention takes.
+#[cfg(test)]
+static TEST_DENSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The model's default for the tiled path when TORC_ATTN_TILE is unset (set_tile_default).
 static TILE_DEFAULT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -719,12 +811,12 @@ fn row_f32(kv: &KvCache, v: bool, at: usize, hd: usize, out: &mut [f32]) {
     if !kv.k32.is_empty() {
         out[..hd].copy_from_slice(if v { &kv.v32[at..at + hd] } else { &kv.k32[at..at + hd] });
     } else if kv.k16.is_empty() {
-        let b = if v { &kv.v } else { &kv.k };
+        let b = if v { kv.v_bytes() } else { &kv.k };
         for (o, &x) in out.iter_mut().zip(&b[at..at + hd]) {
             *o = x as f32;
         }
     } else {
-        let b = if v { &kv.v16 } else { &kv.k16 };
+        let b = if v { kv.v_h16() } else { &kv.k16 };
         for (o, &x) in out.iter_mut().zip(&b[at..at + hd]) {
             *o = x as f32;
         }
@@ -798,7 +890,7 @@ impl Fattn {
                             let ot = &mut o[t * hd..(t + 1) * hd];
                             for (k, j) in (lo(p)..=p).enumerate() {
                                 row_f32(kv, true, (kh * kv.cap + kv.slot(j)) * hd, hd, &mut row);
-                                let c = w[k] / z * kv.v_scale[kh * kv.cap + kv.slot(j)] as f64;
+                                let c = w[k] / z * kv.v_scales()[kh * kv.cap + kv.slot(j)] as f64;
                                 for d in 0..hd {
                                     ot[d] += c * row[d] as f64;
                                 }
@@ -1087,7 +1179,7 @@ impl Fattn {
                     return;
                 }
             }
-            let (m, l) = weights(row, len, to, &kv.v_scale[base..base + len]);
+            let (m, l) = weights(row, len, to, &kv.v_scales()[base..base + len]);
             p[0] = m;
             p[1] = l;
         };
@@ -1101,11 +1193,22 @@ impl Fattn {
         let f32_cache = kv.fmt() == crate::attn::KvFmt::F32;
         let f32c = !f32_cache && slot_count >= (*MIN).max(9) && f32_on();
         let fast_scores_here = fast_on() && fast_fits(kv, hd);
+        // the QSA gather below (a decode token, or a prompt item whose tokens all have a selection) takes the item;
+        // decided first, so the paths before it neither pack nor tile a page it will not read
+        #[cfg(any(
+            target_arch = "aarch64",
+            all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")
+        ))]
+        let gather = gather_on()
+            && sel.is_some_and(|se| {
+                (!f32c && j1 == first + 1 && seen(first).is_some() && se.nv[first] != u32::MAX)
+                    || (j1 > first + 1 && gather_block_on() && (first..j1).all(|t| se.nv[t] != u32::MAX))
+            });
         // ARM i8mm: with the fast scores and enough slots for the pack to pay (it serves every batch of this
         // item), the page goes to matrix order once and the scores run through fast::scores_packed — the same
         // integer sums, so the same bits, eight slots x eight positions x eight dims to the instruction
         #[cfg(target_arch = "aarch64")]
-        let sm = smmla_gate(kv, hd) && slot_count >= smmla_min();
+        let sm = !gather && smmla_gate(kv, hd) && slot_count >= smmla_min();
         #[cfg(target_arch = "aarch64")]
         let mut kp8 = crate::scratch::buf::<i8>("fattn.kp8", if sm { fast::packed_len(len, hd) } else { 0 });
         #[cfg(target_arch = "aarch64")]
@@ -1118,7 +1221,7 @@ impl Fattn {
         // partials, with each slot's chain carried from tile to tile. The scores are per position and the values are
         // chained in position order, so the bits are the same
         #[cfg(target_arch = "aarch64")]
-        if !f32c && !f32_cache && slot_count >= tile_min() && f32_on() && tile_on() {
+        if !gather && !f32c && !f32_cache && slot_count >= tile_min() && f32_on() && tile_on() {
             const TP: usize = 32;
             let mut st = crate::scratch::buf::<f32>("fattn.st", slot_count * PAGE);
             let mut tf = crate::scratch::buf::<f32>("fattn.tf", TP * hd);
@@ -1228,116 +1331,131 @@ impl Fattn {
             }
             return;
         }
-        // a decode token with a QSA selection (one token, below the f32-copy size): only the positions it can weigh
-        // are read, in runs (the pools it picked, and everything from the end of its last complete pool), instead of
-        // scoring the whole page and masking. The scores are per position, the weights run over the whole row as
-        // before (the left-out positions are masked by post, as they would be), and the values chain on from run to
-        // run in position order (values_from), so the bits are the same. TORC_QSA_GATHER=0 turns it off
+        // tokens with a QSA selection: only the positions a token can weigh are read, in runs (the pools it picked,
+        // and everything from the end of its last complete pool), instead of scoring the whole page and masking. The
+        // scores are per position, the weights run over the whole row as before (the left-out positions are masked by
+        // post, as they would be), and the values chain on from run to run in position order (values_from), so the
+        // bits are the same. A decode token (below the f32-copy size) goes this way, and so does a prompt block's item
+        // when every one of its tokens has a selection (each token then on its own, its heads together): a token's
+        // partial does not depend on its batch or on the page copy (the header), so the block's bits are the ones it
+        // had dense. TORC_QSA_GATHER=0 turns both off, TORC_QSA_GATHER_BLOCK=0 the prompt part only
         #[cfg(any(
             target_arch = "aarch64",
             all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")
         ))]
-        if !f32c
-            && j1 == first + 1
-            && gather_on()
-            && seen(first).is_some()
-            && let Some(se) = sel.filter(|se| se.nv[first] != u32::MAX)
-        {
-            let (from, to) = seen(first).unwrap();
-            let lim = se.nv[first] as usize * se.kp;
-            let picked = &se.rows[first * se.stride..];
-            let vis = |i: usize| {
-                let t = page_lo + i;
-                t >= lim || picked[t / se.kp] != 0
-            };
-            // the runs of visible positions in from..to
-            let mut runs: Vec<(usize, usize)> = Vec::new();
-            let mut i = from;
-            while i < to {
-                if !vis(i) {
-                    i += 1;
-                    continue;
-                }
-                let a = i;
-                while i < to && vis(i) {
-                    i += 1;
-                }
-                runs.push((a, i));
-            }
+        if gather && let Some(se) = sel {
             // a page more than the slots need, so that the row offset a run starts at (below PAGE) still leaves the
             // kernels their NS x PAGE
             let mut sc = crate::scratch::buf::<f32>("fattn.scg", 9 * PAGE);
             // TORC_ATTN_FAST=1 scores here as it does over whole pages, so a token gets the same bits alone or in a
             // block
             let fast = fast_on() && fast_fits(kv, hd);
-            let mut s0 = 0;
-            while s0 < slot_count {
-                let step = batch(slot_count - s0);
-                for &(a, b) in &runs {
-                    let (w, at, n) = (&mut sc[a..], base + a, b - a);
-                    match (step, fast) {
-                        (8, true) => {
-                            fast::scores::<8>(kv, at, n, hd, self.scale, std::array::from_fn(|k| qrow(s0 + k)), w)
-                        }
-                        (4, true) => {
-                            fast::scores::<4>(kv, at, n, hd, self.scale, std::array::from_fn(|k| qrow(s0 + k)), w)
-                        }
-                        (2, true) => {
-                            fast::scores::<2>(kv, at, n, hd, self.scale, std::array::from_fn(|k| qrow(s0 + k)), w)
-                        }
-                        (_, true) => fast::scores::<1>(kv, at, n, hd, self.scale, [qrow(s0)], w),
-                        (8, false) => scores::<8>(kv, at, n, hd, self.scale, std::array::from_fn(|k| qrow(s0 + k)), w),
-                        (4, false) => scores::<4>(kv, at, n, hd, self.scale, std::array::from_fn(|k| qrow(s0 + k)), w),
-                        (2, false) => scores::<2>(kv, at, n, hd, self.scale, std::array::from_fn(|k| qrow(s0 + k)), w),
-                        _ => scores::<1>(kv, at, n, hd, self.scale, [qrow(s0)], w),
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            for tok in first..j1 {
+                // this token's slots: slots go token by token, each token's heads together
+                let (ts0, ts1) = ((tok - first) * heads, (tok - first + 1) * heads);
+                let Some((from, to)) = seen(tok) else {
+                    // nothing of the page to see: post writes the empty partial, as on the dense path
+                    for s in ts0..ts1 {
+                        post(s, &mut sc[..PAGE]);
                     }
+                    continue;
+                };
+                let lim = se.nv[tok] as usize * se.kp;
+                let picked = &se.rows[tok * se.stride..];
+                let vis = |i: usize| {
+                    let t = page_lo + i;
+                    t >= lim || picked[t / se.kp] != 0
+                };
+                // the runs of visible positions in from..to
+                runs.clear();
+                let mut i = from;
+                while i < to {
+                    if !vis(i) {
+                        i += 1;
+                        continue;
+                    }
+                    let a = i;
+                    while i < to && vis(i) {
+                        i += 1;
+                    }
+                    runs.push((a, i));
                 }
-                for k in 0..step {
-                    post(s0 + k, &mut sc[k * PAGE..(k + 1) * PAGE]);
-                }
-                for &(a, b) in &runs {
-                    let w = &sc[a..];
-                    match step {
-                        8 => values_from::<8>(
-                            kv,
-                            base + a,
-                            b - a,
-                            hd,
-                            w,
-                            std::array::from_fn(|k| {
-                                let (j, g) = slot(s0 + k);
-                                acc(j, g)
-                            }),
-                        ),
-                        4 => values_from::<4>(
-                            kv,
-                            base + a,
-                            b - a,
-                            hd,
-                            w,
-                            std::array::from_fn(|k| {
-                                let (j, g) = slot(s0 + k);
-                                acc(j, g)
-                            }),
-                        ),
-                        2 => values_from::<2>(
-                            kv,
-                            base + a,
-                            b - a,
-                            hd,
-                            w,
-                            std::array::from_fn(|k| {
-                                let (j, g) = slot(s0 + k);
-                                acc(j, g)
-                            }),
-                        ),
-                        _ => {
-                            let (j, g) = slot(s0);
-                            values_from::<1>(kv, base + a, b - a, hd, w, [acc(j, g)]);
+                let mut s0 = ts0;
+                while s0 < ts1 {
+                    let step = batch(ts1 - s0);
+                    for &(a, b) in &runs {
+                        let (w, at, n) = (&mut sc[a..], base + a, b - a);
+                        match (step, fast) {
+                            (8, true) => {
+                                fast::scores::<8>(kv, at, n, hd, self.scale, std::array::from_fn(|k| qrow(s0 + k)), w)
+                            }
+                            (4, true) => {
+                                fast::scores::<4>(kv, at, n, hd, self.scale, std::array::from_fn(|k| qrow(s0 + k)), w)
+                            }
+                            (2, true) => {
+                                fast::scores::<2>(kv, at, n, hd, self.scale, std::array::from_fn(|k| qrow(s0 + k)), w)
+                            }
+                            (_, true) => fast::scores::<1>(kv, at, n, hd, self.scale, [qrow(s0)], w),
+                            (8, false) => {
+                                scores::<8>(kv, at, n, hd, self.scale, std::array::from_fn(|k| qrow(s0 + k)), w)
+                            }
+                            (4, false) => {
+                                scores::<4>(kv, at, n, hd, self.scale, std::array::from_fn(|k| qrow(s0 + k)), w)
+                            }
+                            (2, false) => {
+                                scores::<2>(kv, at, n, hd, self.scale, std::array::from_fn(|k| qrow(s0 + k)), w)
+                            }
+                            _ => scores::<1>(kv, at, n, hd, self.scale, [qrow(s0)], w),
                         }
                     }
+                    for k in 0..step {
+                        post(s0 + k, &mut sc[k * PAGE..(k + 1) * PAGE]);
+                    }
+                    for &(a, b) in &runs {
+                        let w = &sc[a..];
+                        match step {
+                            8 => values_from::<8>(
+                                kv,
+                                base + a,
+                                b - a,
+                                hd,
+                                w,
+                                std::array::from_fn(|k| {
+                                    let (j, g) = slot(s0 + k);
+                                    acc(j, g)
+                                }),
+                            ),
+                            4 => values_from::<4>(
+                                kv,
+                                base + a,
+                                b - a,
+                                hd,
+                                w,
+                                std::array::from_fn(|k| {
+                                    let (j, g) = slot(s0 + k);
+                                    acc(j, g)
+                                }),
+                            ),
+                            2 => values_from::<2>(
+                                kv,
+                                base + a,
+                                b - a,
+                                hd,
+                                w,
+                                std::array::from_fn(|k| {
+                                    let (j, g) = slot(s0 + k);
+                                    acc(j, g)
+                                }),
+                            ),
+                            _ => {
+                                let (j, g) = slot(s0);
+                                values_from::<1>(kv, base + a, b - a, hd, w, [acc(j, g)]);
+                            }
+                        }
+                    }
+                    s0 += step;
                 }
-                s0 += step;
             }
             return;
         }
@@ -1511,10 +1629,10 @@ mod portable {
             let b = if v { &kv.v32 } else { &kv.k32 };
             std::array::from_fn(|l| b[at + l])
         } else if kv.k16.is_empty() {
-            let b = if v { &kv.v } else { &kv.k };
+            let b = if v { kv.v_bytes() } else { &kv.k };
             std::array::from_fn(|l| b[at + l] as f32)
         } else {
-            let b = if v { &kv.v16 } else { &kv.k16 };
+            let b = if v { kv.v_h16() } else { &kv.k16 };
             std::array::from_fn(|l| b[at + l] as f32)
         }
     }
@@ -1650,12 +1768,12 @@ mod neon {
                 if !kf.is_empty() {
                     conv(&kv.k[at..at + n], kf);
                 }
-                conv(&kv.v[at..at + n], vf);
+                conv(kv.v_bytes()[at..at + n].as_ref(), vf);
             } else {
                 if !kf.is_empty() {
                     conv(&kv.k16[at..at + n], kf);
                 }
-                conv(&kv.v16[at..at + n], vf);
+                conv(&kv.v_h16()[at..at + n], vf);
             }
         }
     }
@@ -1680,9 +1798,9 @@ mod neon {
             match (kv.k16.is_empty(), v) {
                 _ if !kv.k32.is_empty() => conv(if v { &kv.v32[at..at + n] } else { &kv.k32[at..at + n] }, out),
                 (true, false) => conv(&kv.k[at..at + n], out),
-                (true, true) => conv(&kv.v[at..at + n], out),
+                (true, true) => conv(kv.v_bytes()[at..at + n].as_ref(), out),
                 (false, false) => conv(&kv.k16[at..at + n], out),
-                (false, true) => conv(&kv.v16[at..at + n], out),
+                (false, true) => conv(&kv.v_h16()[at..at + n], out),
             }
         }
     }
@@ -2047,12 +2165,12 @@ mod neon {
             if !kv.v32.is_empty() {
                 assert!(kv.v32.len() >= at + nt * hd);
                 values_rows_from::<NS, f32, true>(kv.v32.as_ptr().add(at), nt, hd, w.as_ptr(), op);
-            } else if kv.v16.is_empty() {
-                assert!(kv.v.len() >= at + nt * hd);
-                values_rows_from::<NS, i8, true>(kv.v.as_ptr().add(at), nt, hd, w.as_ptr(), op);
+            } else if kv.v_h16().is_empty() {
+                assert!(kv.v_bytes().len() >= at + nt * hd);
+                values_rows_from::<NS, i8, true>(kv.v_bytes().as_ptr().add(at), nt, hd, w.as_ptr(), op);
             } else {
-                assert!(kv.v16.len() >= at + nt * hd);
-                values_rows_from::<NS, i16, true>(kv.v16.as_ptr().add(at), nt, hd, w.as_ptr(), op);
+                assert!(kv.v_h16().len() >= at + nt * hd);
+                values_rows_from::<NS, i16, true>(kv.v_h16().as_ptr().add(at), nt, hd, w.as_ptr(), op);
             }
         }
     }
@@ -2075,12 +2193,12 @@ mod neon {
             if !kv.v32.is_empty() {
                 assert!(kv.v32.len() >= at + nt * hd);
                 values_rows::<NS, f32>(kv.v32.as_ptr().add(at), nt, hd, w.as_ptr(), op);
-            } else if kv.v16.is_empty() {
-                assert!(kv.v.len() >= at + nt * hd);
-                values_rows::<NS, i8>(kv.v.as_ptr().add(at), nt, hd, w.as_ptr(), op);
+            } else if kv.v_h16().is_empty() {
+                assert!(kv.v_bytes().len() >= at + nt * hd);
+                values_rows::<NS, i8>(kv.v_bytes().as_ptr().add(at), nt, hd, w.as_ptr(), op);
             } else {
-                assert!(kv.v16.len() >= at + nt * hd);
-                values_rows::<NS, i16>(kv.v16.as_ptr().add(at), nt, hd, w.as_ptr(), op);
+                assert!(kv.v_h16().len() >= at + nt * hd);
+                values_rows::<NS, i16>(kv.v_h16().as_ptr().add(at), nt, hd, w.as_ptr(), op);
             }
         }
     }
@@ -2224,12 +2342,12 @@ mod x86 {
                 if !kf.is_empty() {
                     conv(&kv.k[at..at + n], kf);
                 }
-                conv(&kv.v[at..at + n], vf);
+                conv(kv.v_bytes()[at..at + n].as_ref(), vf);
             } else {
                 if !kf.is_empty() {
                     conv(&kv.k16[at..at + n], kf);
                 }
-                conv(&kv.v16[at..at + n], vf);
+                conv(&kv.v_h16()[at..at + n], vf);
             }
         }
     }
@@ -2471,12 +2589,12 @@ mod x86 {
             if !kv.v32.is_empty() {
                 assert!(kv.v32.len() >= at + nt * hd);
                 values_rows_from::<NS, f32, true>(kv.v32.as_ptr().add(at), nt, hd, w.as_ptr(), op);
-            } else if kv.v16.is_empty() {
-                assert!(kv.v.len() >= at + nt * hd);
-                values_rows_from::<NS, i8, true>(kv.v.as_ptr().add(at), nt, hd, w.as_ptr(), op);
+            } else if kv.v_h16().is_empty() {
+                assert!(kv.v_bytes().len() >= at + nt * hd);
+                values_rows_from::<NS, i8, true>(kv.v_bytes().as_ptr().add(at), nt, hd, w.as_ptr(), op);
             } else {
-                assert!(kv.v16.len() >= at + nt * hd);
-                values_rows_from::<NS, i16, true>(kv.v16.as_ptr().add(at), nt, hd, w.as_ptr(), op);
+                assert!(kv.v_h16().len() >= at + nt * hd);
+                values_rows_from::<NS, i16, true>(kv.v_h16().as_ptr().add(at), nt, hd, w.as_ptr(), op);
             }
         }
     }
@@ -2499,12 +2617,12 @@ mod x86 {
             if !kv.v32.is_empty() {
                 assert!(kv.v32.len() >= at + nt * hd);
                 values_rows::<NS, f32>(kv.v32.as_ptr().add(at), nt, hd, w.as_ptr(), op);
-            } else if kv.v16.is_empty() {
-                assert!(kv.v.len() >= at + nt * hd);
-                values_rows::<NS, i8>(kv.v.as_ptr().add(at), nt, hd, w.as_ptr(), op);
+            } else if kv.v_h16().is_empty() {
+                assert!(kv.v_bytes().len() >= at + nt * hd);
+                values_rows::<NS, i8>(kv.v_bytes().as_ptr().add(at), nt, hd, w.as_ptr(), op);
             } else {
-                assert!(kv.v16.len() >= at + nt * hd);
-                values_rows::<NS, i16>(kv.v16.as_ptr().add(at), nt, hd, w.as_ptr(), op);
+                assert!(kv.v_h16().len() >= at + nt * hd);
+                values_rows::<NS, i16>(kv.v_h16().as_ptr().add(at), nt, hd, w.as_ptr(), op);
             }
         }
     }
@@ -2630,7 +2748,7 @@ mod tests {
                 let o = &mut out[t * qd + h * hd..t * qd + (h + 1) * hd];
                 for (k, &j) in js.iter().enumerate() {
                     row_f32(kv, true, (kh * kv.cap + j) * hd, hd, &mut row);
-                    let vs = kv.v_scale[kh * kv.cap + j] as f64;
+                    let vs = kv.v_scales()[kh * kv.cap + j] as f64;
                     for d in 0..hd {
                         o[d] += (w[k] / z * row[d] as f64 * vs) as f32;
                     }
@@ -3062,6 +3180,63 @@ mod tests {
                     "token {t}"
                 );
             }
+        }
+    }
+
+    /// A prompt block whose tokens all have a selection goes through the gather, one with a token that has none stays
+    /// on the dense scores with the mask: the same tokens give the same bits both ways (a token's partials do not
+    /// depend on the rest of its block), and match the reference. Blocks big enough for the f32 page copy, f16 and int8
+    /// caches, picks dense and sparse.
+    #[test]
+    fn selection_block_gather() {
+        let _one = one_caller();
+        let mut s = 0x9a7e_2026_1205_0001u64;
+        for &(nh, nkv, hd, kv_f16, n, pos0, density) in &[
+            (16, 2, 128, true, 24, 700, 0.3f32),
+            (16, 2, 256, true, 40, 1100, 0.8),
+            (8, 2, 64, false, 33, 900, 0.5),
+            (16, 2, 256, false, 70, 600, 0.1),
+            // a block straddling page boundaries, picks nearly everything (just past the budget), and a long block
+            // big enough for the f32 page copy on the dense side
+            (16, 2, 256, true, 300, 250, 0.98),
+            (16, 2, 128, true, 600, 1500, 0.4),
+        ] {
+            let m = n + 1;
+            let kv = cache(&mut s, nkv, hd, pos0 + m + 3, kv_f16);
+            let (qd, kp) = (nh * hd, 4);
+            let stride = (pos0 + m).div_ceil(kp);
+            let q: Vec<f32> = (0..m * qd).map(|_| rnd(&mut s)).collect();
+            let rows: Vec<u8> = (0..m * stride).map(|_| (rnd(&mut s).abs() < density) as u8).collect();
+            // every token's complete pools are covered by its picks, its open pool is its tail; token n (only in the
+            // longer block) has no selection, which keeps that block on the dense path
+            let nv: Vec<u32> = (0..m).map(|t| if t == n { u32::MAX } else { ((pos0 + t + 1) / kp) as u32 }).collect();
+            let f = Fattn::new(nh, nkv, hd, Some(0.05), 0);
+            let se = Sel { rows: &rows, nv: &nv, stride, kp };
+            let mut gathered = vec![0.0f32; n * qd];
+            f.run_block(&kv, &q, qd, n, pos0 as u32, &mut gathered, Some(&se));
+            // the same n tokens with the block gather switched off: every item dense, whatever its tiles
+            TEST_DENSE.store(true, Ordering::Relaxed);
+            let mut dense_all = vec![0.0f32; n * qd];
+            f.run_block(&kv, &q, qd, n, pos0 as u32, &mut dense_all, Some(&se));
+            TEST_DENSE.store(false, Ordering::Relaxed);
+            // and the longer block, kept dense by its token without a selection
+            let mut dense = vec![0.0f32; m * qd];
+            f.run_block(&kv, &q, qd, m, pos0 as u32, &mut dense, Some(&se));
+            for t in 0..n {
+                let g = &gathered[t * qd..(t + 1) * qd];
+                assert!(
+                    g.iter().zip(&dense_all[t * qd..(t + 1) * qd]).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "nh {nh} hd {hd} n {n} pos0 {pos0} f16 {kv_f16}: token {t} differs gathered v dense (switch)"
+                );
+                assert!(
+                    g.iter().zip(&dense[t * qd..(t + 1) * qd]).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "nh {nh} hd {hd} n {n} pos0 {pos0} f16 {kv_f16}: token {t} differs gathered v dense (block)"
+                );
+            }
+            let r = reference_sel(&f, &kv, &q, n, pos0, Some(&se));
+            let worst = gathered.iter().zip(&r).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let scale = r.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            assert!(worst <= 1e-5 * scale.max(1e-3), "nh {nh} hd {hd} n {n}: {worst} of {scale}");
         }
     }
 

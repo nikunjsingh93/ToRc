@@ -101,6 +101,20 @@ pub struct Model {
     hcm: Option<crate::hc::HcModel>,
     /// the other architectures' residual rows between the pieces of a pass (std_embed / std_layers / std_head)
     px: Vec<f32>,
+    /// The prompt's image embeddings, by absolute position: each entry is one image's rows, starting at the position of
+    /// its first `<|image_pad|>` token, `rows.len() / d_model` rows deep. std_embed writes these rows instead of the
+    /// token table's. Empty for a prompt with no image, which is every prompt until one arrives.
+    vision_rows: Vec<(u32, Vec<f32>)>,
+    /// the same spans again, one list per deepstack projector: what Qwen3 VL adds to the picture's rows after each of
+    /// its first layers (empty for every other model, and for a tower whose file names no projector)
+    vision_deep: Vec<Vec<(u32, Vec<f32>)>>,
+    /// The m-rope planes of the current pass, one `[temporal, height, width, spare]` per position, as long as the pass.
+    /// None is the usual case: one position per token, and attention takes rope_row's plain table.
+    pos4: Option<Vec<[u32; 4]>>,
+    /// With planes set, the rope position of a token past them is its own position plus this (rope_pos): a picture
+    /// advances the positions by its grid's longer side, not by its token count, so the reply and every later turn
+    /// carry on from the last plane rather than from the token count. 0 without planes.
+    pos_shift: i64,
     /// the pipeline worker's layers were pulled back here (pull_states), so passes run on this machine alone
     pipe_off: bool,
     /// the next prefill_blocks_at is the prompt's last stretch before a pull: its last block brings the worker's layer
@@ -121,6 +135,9 @@ pub struct Model {
     half_rows: usize,
     /// a pipeline worker's marks (OP_SAVE / OP_LOAD), by slot (pipe::MARK_SLOTS)
     wmark: [Option<Vec<(Vec<f32>, Vec<u16>)>>; crate::pipe::MARK_SLOTS],
+    /// dflash: capture each pass's layer-input rows at these layers (ascending), one n x d_model block per layer per
+    /// pass, for the drafter's cache (dflash.rs); at most `cap` rows per layer are kept (0 = all)
+    dcap: Option<(Vec<u32>, Vec<Vec<f32>>, usize)>,
 }
 
 /// A sequence's state at one point, to resume from there (save_mark / load_mark): the split, this machine's DeltaNet
@@ -208,25 +225,36 @@ impl Model {
                 .and_then(|b| b.experts)
                 .ok_or_else(|| format::Error(format!("layer {l}: no routed experts")))?;
             let mixer = if h.is_attention(l) {
-                // deepseek2: multi-head latent attention (mla.rs)
-                let mut a = if h.mla.is_some() { AttnLayer::load_mla(&w, &h, l)? } else { AttnLayer::load(&w, l)? };
+                // deepseek2 (and bailingmoe3's every 4th layer): multi-head latent attention (mla.rs)
+                let mut a = if h.mla.is_some() && h.is_mla(l) {
+                    AttnLayer::load_mla(&w, &h, l)?
+                } else {
+                    AttnLayer::load(&w, l)?
+                };
                 if h.hc > 0 {
                     a.load_indexer(&w, &h)?;
                 }
-                Mixer::Attn(a, KvCache::new(&h, n_ctx as usize))
+                let shared_rows = a.mla.is_some();
+                Mixer::Attn(a, {
+                    let mut kv = KvCache::new(&h, n_ctx as usize);
+                    if shared_rows {
+                        kv.share_v_with_k();
+                    }
+                    kv
+                })
             } else {
                 Mixer::Rec(RecLayer::load(&w, &h, l)?, RecState::new(&h))
             };
             let hc = h.hc > 0;
             let mut moe = MoeLayer::load(&w, l, group)?;
             moe.hc = hc;
-            if hc {
-                moe.use_f32_router(&w)?;
-            }
             // deepseek2's gating (sigmoid, renormalised, scaled), for routed layers only: a dense layer's one expert
             // has no router and keeps its weight of 1
             if w.layer_experts(group).n_expert > 1 {
                 (moe.sigmoid, moe.norm_w, moe.w_scale) = (h.gate_sigmoid, h.norm_w, h.w_scale);
+                // bailingmoe3: llama.cpp keeps only the n_group_used groups with the highest sum of their two best
+                // biased probs (llama-graph.cpp:2416-2437) before taking the top-k experts
+                (moe.n_groups, moe.group_used) = (h.n_expert_groups as usize, h.n_group_used as usize);
             }
             layers.push(Layer {
                 attn_norm: if hc { Vec::new() } else { w.layer(l, "attn_norm.weight")?.f32s()? },
@@ -288,6 +316,10 @@ impl Model {
             hidden: Vec::new(),
             hidden_log: None,
             px: Vec::new(),
+            vision_rows: Vec::new(),
+            vision_deep: Vec::new(),
+            pos4: None,
+            pos_shift: 0,
             pipe_off: false,
             stream_pull: false,
             psplit: std::cell::Cell::new(0),
@@ -298,6 +330,7 @@ impl Model {
                 .map_or(0, |f| ((f * 64.0).round() as u32).clamp(1, 63)),
             half_rows: 0,
             wmark: Default::default(),
+            dcap: None,
             hcm,
         })
     }
@@ -358,7 +391,7 @@ impl Model {
         if pos >= self.n_ctx {
             return err("position past the context");
         }
-        self.hc_embed(&[token])?;
+        self.hc_embed(&[token], pos)?;
         let s = self.split();
         self.hc_layers(&[token], pos, 0, s)?;
         Ok(self.hcm.as_ref().unwrap().res[..self.hc_width()].to_vec())
@@ -461,6 +494,11 @@ impl Model {
                 crate::rec::commit(&h, r, st, keep as usize);
             }
         }
+    }
+
+    /// Whether this file carries qwen4exp's MTP block (TORC_MTP_FILE on an hc model).
+    pub fn has_mtp_hc(&self) -> bool {
+        self.mtp_hc.is_some()
     }
 
     /// Whether pipelined speculation (half / half_send / spec_begin ..) can run: it needs qwen4exp's MTP block here and
@@ -600,7 +638,7 @@ impl Model {
         kops::dequantize(emb.t.ty, &emb.data[token as usize * rb..(token as usize + 1) * rb], &mut x);
         let half = (h.n_rot / 2) as usize;
         let (mut cs, mut sn) = (vec![0.0f32; half], vec![0.0f32; half]);
-        crate::vision::rope_slot(&mut cs, &mut sn, pos, h.n_rot, h.rope_base);
+        rope_row(&mut cs, &mut sn, self.rope_pos(pos), h.n_rot, h.rope_base);
         let mut xn = vec![0.0f32; dm];
         let mut xq = Q8::new(dm / QK);
         let trace = crate::switches::get("TORC_TRACE").is_some_and(|v| v != "0");
@@ -705,7 +743,7 @@ impl Model {
             return self.forward_hc(tokens, pos0, logits, true);
         }
         let nl = self.layers.len();
-        self.std_embed(tokens)?;
+        self.std_embed_at(tokens, pos0)?;
         // two machines as a layer pipeline (pipe.rs): this machine's layers, then the worker's and its head
         if let Some(cl) = self.pipe() {
             let s = self.split();
@@ -766,20 +804,16 @@ impl Model {
         self.hidden = xn;
     }
 
-    /// The residual rows of n tokens start as their embeddings (px).
-    fn std_embed(&mut self, tokens: &[u32]) -> Result<()> {
+    /// The residual rows of n tokens at absolute positions pos0.. start as their embeddings (px). An image's rows, when
+    /// the prompt carries one, replace the table rows of the positions they cover: the tower wrote those rows, and the
+    /// `<|image_pad|>` token's own embedding is a placeholder the model never saw in training.
+    fn std_embed_at(&mut self, tokens: &[u32], pos0: u32) -> Result<()> {
         let dm = self.h.d_model as usize;
         let n = tokens.len();
         let emb = self.w.need("token_embd.weight")?;
         let rb = emb.row_bytes();
         self.px.resize(n * dm, 0.0);
         for (t, &tok) in tokens.iter().enumerate() {
-            if crate::vision::is_row(tok) {
-                if !crate::vision::copy_row(tok, &mut self.px[t * dm..(t + 1) * dm]) {
-                    return err("an image in the prompt is no longer known (send it again)");
-                }
-                continue;
-            }
             if tok as usize >= emb.shape().1 {
                 return err("token out of range");
             }
@@ -789,7 +823,47 @@ impl Model {
                 &mut self.px[t * dm..(t + 1) * dm],
             );
         }
+        self.paste_vision(pos0, n, dm);
         Ok(())
+    }
+
+    /// The image rows over the block pos0..pos0+n, into px. A block that holds no image position copies nothing.
+    fn paste_vision(&mut self, pos0: u32, n: usize, dm: usize) {
+        if self.vision_rows.is_empty() {
+            return;
+        }
+        let end = pos0 + n as u32;
+        for (start, rows) in self.vision_rows.iter() {
+            let start = *start;
+            let depth = (rows.len() / dm) as u32;
+            let (s, e) = (start.max(pos0), (start + depth).min(end));
+            for p in s..e {
+                let (r, dst) = ((p - start) as usize * dm, (p - pos0) as usize * dm);
+                if let Some(src) = rows.get(r..r + dm) {
+                    self.px[dst..dst + dm].copy_from_slice(src);
+                }
+            }
+        }
+    }
+
+    /// One deepstack plane onto the residual rows of a block: plane `l`'s spans added to the picture's rows, every
+    /// other row untouched. An associated function rather than a method because the layer loop holds `layers`
+    /// mutably, and a per-row add so the bits do not depend on the thread count any more than the rest of the pass.
+    fn add_deepstack(spans: &[(u32, Vec<f32>)], x: &mut [f32], pos0: u32, n: usize, dm: usize) {
+        let end = pos0 + n as u32;
+        for (start, rows) in spans {
+            let start = *start;
+            let depth = (rows.len() / dm) as u32;
+            let (s, e) = (start.max(pos0), (start + depth).min(end));
+            for p in s..e {
+                let (src, dst) = ((p - start) as usize * dm, (p - pos0) as usize * dm);
+                if let Some(v) = rows.get(src..src + dm) {
+                    for (a, &b) in x[dst..dst + dm].iter_mut().zip(v) {
+                        *a += b;
+                    }
+                }
+            }
+        }
     }
 
     /// Layers l0..l1 for n rows at positions pos0.., on the residual rows (px), through the block paths (the same bits
@@ -823,6 +897,17 @@ impl Model {
         let h = self.h.clone();
         let dm = h.d_model as usize;
         let nb = dm / QK;
+        // the block's rope planes, taken out so the layer loop can hold self.layers mutably; put back below
+        let pos4 = std::mem::take(&mut self.pos4);
+        let deep = std::mem::take(&mut self.vision_deep);
+        // this block's planes: the prompt's own, and past them (the reply, a verify block) one plane per token at
+        // rope_pos's position. None for every text run, as before
+        let shift = self.pos_shift;
+        let block_planes: Option<Vec<[u32; 4]>> = pos4.as_ref().map(|p| {
+            (pos0..pos0 + n as u32)
+                .map(|q| p.get(q as usize).copied().unwrap_or([(q as i64 + shift) as u32; 4]))
+                .collect()
+        });
         let mut x = std::mem::take(&mut self.px);
         let mut xn = vec![0.0f32; n * dm];
         let mut xq = Q8::new(n * nb);
@@ -846,13 +931,26 @@ impl Model {
             }
         });
         for (l, ly) in self.layers.iter_mut().enumerate().take(l1).skip(l0) {
+            // dflash: this residual is layer l's input; keep the rows for the drafter when it reads this layer
+            if let Some((ls, bufs, cap)) = self.dcap.as_mut()
+                && let Ok(i) = ls.binary_search(&(l as u32))
+            {
+                let b = &mut bufs[i];
+                b.extend_from_slice(&x[..n * dm]);
+                // a windowed drafter never needs the old rows: drop them at once, before they cost memory or fc time
+                if *cap > 0 && b.len() > *cap * dm {
+                    b.drain(..b.len() - *cap * dm);
+                }
+            }
             norm_all(&mut xn, xq.view_mut(), &x, &ly.attn_norm);
             lap(&mut p.norm, &mut tm);
             let rec = matches!(ly.mixer, Mixer::Rec(..));
             r = match &mut ly.mixer {
                 Mixer::Rec(rl, st) => crate::rec::rec_block(&self.w, &h, rl, st, &xn, xq.view(), &mut x, n),
                 Mixer::Attn(a, kv) => {
-                    crate::attn::attn_block(&self.w, &h, a, &self.eng, kv, pos0, &xn, xq.view(), &mut x, n)
+                    // the block's rope planes when the prompt carries an image (None for every text run)
+                    let planes = block_planes.as_deref();
+                    crate::attn::attn_block(&self.w, &h, a, &self.eng, kv, pos0, planes, &xn, xq.view(), &mut x, n)
                 }
             };
             if r.is_err() {
@@ -873,12 +971,20 @@ impl Model {
             if trace > 0 {
                 crate::ops::trace_state(l, &x[(n - 1) * dm..n * dm]);
             }
+            // Qwen3 VL: the deepstack projectors join the residual stream after the layer of their number — plane 1
+            // after layer 0, plane 2 after layer 1, and so on — at the picture's rows only. A text row never gets
+            // one, which is what the model was trained with, and the trace above stays the layer's own output.
+            if let Some(spans) = deep.get(l) {
+                Self::add_deepstack(spans, &mut x, pos0, n, dm);
+            }
             r = after(ly);
             if r.is_err() {
                 break;
             }
         }
         self.px = x;
+        self.pos4 = pos4;
+        self.vision_deep = deep;
         self.prof = p;
         r
     }
@@ -902,6 +1008,63 @@ impl Model {
         crate::moe::apply_group_multi(&mut [(Mat::of(&out), logits)], xq.view(), n);
         self.prof.out += tm.elapsed().as_secs_f64();
         Ok(())
+    }
+
+    /// The tower's embedding rows for the images in the next prompt, and the m-rope planes of its tokens. Each span in
+    /// `rows` starts at the absolute position of that image's first `<|image_pad|>` and is `rows.len() / d_model` rows
+    /// deep; `planes` gives `[temporal, height, width, spare]` for every token of the prompt. Rows and planes are
+    /// numbered differently: a picture costs the prompt `nx * ny` rows and only `max(nx, ny)` positions, so a second
+    /// picture's rows stand past where its positions are. Both empty is a text-only prompt, and no path in the pass
+    /// reads them. A position past `planes` (the generated answer) carries on from the last plane (rope_pos), as the
+    /// reference does: the picture advanced the positions by its grid's longer side, so the token count is ahead of
+    /// the rope position by the rest of the grid.
+    pub fn set_vision(
+        &mut self,
+        rows: Vec<(u32, Vec<f32>)>,
+        deep: Vec<Vec<(u32, Vec<f32>)>>,
+        planes: Vec<[u32; 4]>,
+    ) -> Result<()> {
+        let dm = self.h.d_model as usize;
+        let mut cover = 0u32;
+        for (start, r) in &rows {
+            if !r.len().is_multiple_of(dm) {
+                return err("an image embedding span is not a whole number of rows");
+            }
+            cover = cover.max(*start + (r.len() / dm) as u32);
+        }
+        // a deepstack span is the same rows again, projected again: same width, and it cannot reach past the image
+        for (k, spans) in deep.iter().enumerate() {
+            for (start, r) in spans {
+                if !r.len().is_multiple_of(dm) {
+                    return err(format!("deepstack plane {k} holds a span that is not a whole number of rows"));
+                }
+                if *start + (r.len() / dm) as u32 > cover {
+                    return err(format!("deepstack plane {k} reaches past the image it belongs to"));
+                }
+            }
+        }
+        if rows.is_empty() != planes.is_empty() {
+            return err("image embedding rows without rope planes, or rope planes without rows");
+        }
+        if (planes.len() as u32) < cover {
+            return err("the rope planes stop before the last image row");
+        }
+        self.vision_rows = rows;
+        // the last plane is a text token's (the picture's end marker at least), all four equal: the next position
+        // after it is that plus one
+        self.pos_shift = planes.last().map_or(0, |l| l[0] as i64 + 1 - planes.len() as i64);
+        self.vision_deep = deep;
+        self.pos4 = if planes.is_empty() { None } else { Some(planes) };
+        Ok(())
+    }
+
+    /// The rope position of token position `p`: `p` itself without planes, or past them `p` plus pos_shift (the
+    /// reply after a picture). Inside the planes the planes give it, and the single-token path is never there.
+    fn rope_pos(&self, p: u32) -> u32 {
+        match &self.pos4 {
+            Some(v) if p as usize >= v.len() => (p as i64 + self.pos_shift) as u32,
+            _ => p,
+        }
     }
 
     /// A prompt in blocks of `block` from position 0, with each block's logits (every row's when `rows` is set, else
@@ -984,11 +1147,11 @@ impl Model {
                 let pos = pos0 + (b * block) as u32;
                 let t = std::time::Instant::now();
                 let st: &[f32] = if self.hcm.is_some() {
-                    self.hc_embed(ch)?;
+                    self.hc_embed(ch, pos)?;
                     self.hc_layers(ch, pos, 0, s)?;
                     &self.hcm.as_ref().unwrap().res
                 } else {
-                    self.std_embed(ch)?;
+                    self.std_embed_at(ch, pos)?;
                     self.std_layers(pos, ch.len(), 0, s)?;
                     &self.px
                 };
@@ -1072,7 +1235,7 @@ impl Model {
             return err("position past the context");
         }
         let nl = self.layers.len();
-        self.hc_embed(tokens)?;
+        self.hc_embed(tokens, pos0)?;
         // two machines as a layer pipeline (pipe.rs): this machine's layers, then the worker's and its head
         if let Some(cl) = self.pipe() {
             let s = self.split();
@@ -1255,31 +1418,63 @@ impl Model {
     }
 
     /// The streams of n tokens start as their embeddings (hc copies of each).
-    fn hc_embed(&mut self, tokens: &[u32]) -> Result<()> {
+    fn hc_embed(&mut self, tokens: &[u32], pos0: u32) -> Result<()> {
         let (dm, hc) = (self.h.d_model as usize, self.h.hc as usize);
         let d = hc * dm;
         let n = tokens.len();
-        let Model { w, hcm, .. } = self;
+        let Model { w, hcm, vision_rows, .. } = self;
         let hm = hcm.as_mut().unwrap();
         let emb = w.need("token_embd.weight")?;
         let rb = emb.row_bytes();
         let mut x = vec![0.0f32; dm];
         hm.res.resize(n * d, 0.0);
         for (t, &tok) in tokens.iter().enumerate() {
-            if crate::vision::is_row(tok) {
-                if !crate::vision::copy_row(tok, &mut x) {
-                    return err("an image in the prompt is no longer known (send it again)");
-                }
-            } else if tok as usize >= emb.shape().1 {
+            if tok as usize >= emb.shape().1 {
                 return err("token out of range");
-            } else {
-                kops::dequantize(emb.t.ty, &emb.data[tok as usize * rb..(tok as usize + 1) * rb], &mut x);
+            }
+            kops::dequantize(emb.t.ty, &emb.data[tok as usize * rb..(tok as usize + 1) * rb], &mut x);
+            let pos = pos0 + t as u32;
+            for (start, rows) in vision_rows.iter() {
+                if pos >= *start {
+                    let o = (pos - *start) as usize * dm;
+                    if let Some(row) = rows.get(o..o + dm) {
+                        x.copy_from_slice(row);
+                        break;
+                    }
+                }
             }
             for s in 0..hc {
                 hm.res[t * d + s * dm..t * d + (s + 1) * dm].copy_from_slice(&x);
             }
         }
         Ok(())
+    }
+
+    /// dflash: capture each pass's layer-input rows at these layers (a drafter reads the concatenation of them). The
+    /// capture holds one n x d_model block per layer per pass, in ascending layer order; turn it off with an empty
+    /// list.
+    pub fn dflash_capture(&mut self, layers: &[u32], cap: usize) {
+        if layers.is_empty() {
+            self.dcap = None;
+            return;
+        }
+        let mut ls = layers.to_vec();
+        ls.sort_unstable();
+        ls.dedup();
+        let n = ls.len();
+        self.dcap = Some((ls, vec![Vec::new(); n], cap));
+    }
+
+    /// dflash: take the rows captured by the passes since the last call, one block per layer (empty when capture is
+    /// off). Every layer's block has the same number of rows: the capture keeps the newest rows when capped.
+    pub fn dflash_features(&mut self) -> Vec<f32> {
+        self.dcap.as_mut().map_or_else(Vec::new, |(_, b, _)| {
+            let mut out = Vec::with_capacity(b.iter().map(|v| v.len()).sum());
+            for v in b.iter_mut() {
+                out.append(v);
+            }
+            out
+        })
     }
 
     /// A new sequence (a pipeline worker's next connection): every DeltaNet layer goes back to a zero state, with no
@@ -1764,6 +1959,19 @@ impl Model {
         let (dm, hc) = (h.d_model as usize, h.hc as usize);
         let (d, nb) = (hc * dm, dm / QK);
         let n = tokens.len();
+        let image_rows: Vec<bool> = (0..n)
+            .map(|i| {
+                let p = pos0 + i as u32;
+                self.vision_rows.iter().any(|(start, rows)| p >= *start && (p - *start) < (rows.len() / dm) as u32)
+            })
+            .collect();
+        let positions = self.pos4.clone();
+        let shift = self.pos_shift;
+        let block_planes: Option<Vec<[u32; 4]>> = positions.as_ref().map(|p| {
+            (pos0..pos0 + n as u32)
+                .map(|q| p.get(q as usize).copied().unwrap_or([(q as i64 + shift) as u32; 4]))
+                .collect()
+        });
         let Model { w, layers, eng, scratch, hcm, prof, .. } = self;
         let hm = hcm.as_mut().unwrap();
         let mut x = vec![0.0f32; n * dm];
@@ -1772,7 +1980,11 @@ impl Model {
         let half = (h.n_rot / 2) as usize;
         let (mut cs, mut sn) = (vec![0.0f32; half], vec![0.0f32; half]);
         if n == 1 {
-            rope_row(&mut cs, &mut sn, pos0, h.n_rot, h.rope_base);
+            if let Some(planes) = &block_planes {
+                crate::ops::rope_row_sections(&mut cs, &mut sn, planes[0], h.n_rot, h.rope_base, &h.rope_sections);
+            } else {
+                rope_row(&mut cs, &mut sn, pos0, h.n_rot, h.rope_base);
+            }
         }
         use std::time::Instant;
         let mut tm = Instant::now();
@@ -1790,14 +2002,12 @@ impl Model {
             // the next layer, if this machine runs it (a pipeline's main machine does not read the worker's experts)
             let next = tail.first().filter(|_| l + 1 < l1);
             if let Some(ng) = hm.ng.as_mut().filter(|g| g.layer as usize == l) {
-                ng.apply(w, &h, tokens, pos0 as usize, &mut hm.res)?;
+                ng.apply(w, &h, tokens, pos0 as usize, &mut hm.res, &image_rows)?;
             }
             let lh = ly.hc.as_ref().unwrap();
             for part in 0..2 {
                 crate::hc::hc_mix(w, &h, &lh.mix[part], &hm.res, 0, n, &mut xn, &mut hm.bufs);
-                // an f32 router reads the experts' mix unrounded
-                let bf16 = part == 0 || ly.moe.router32.is_empty();
-                crate::hc::prep(dm, &mut xn, xq.view_mut(), n, bf16);
+                crate::hc::prep(dm, &mut xn, xq.view_mut(), n);
                 x.fill(0.0);
                 lap(&mut p.norm, &mut tm);
                 if part == 1 {
@@ -1837,11 +2047,23 @@ impl Model {
                         }
                         Mixer::Attn(a, kv) => {
                             // the indexer (QSA) runs on the layer's input, then the attention reads its picks
-                            crate::attn::qsa_prepare(w, &h, a, kv, &xn, n, pos0);
+                            crate::attn::qsa_prepare(w, &h, a, kv, &xn, n, pos0, positions.as_deref(), shift);
                             if n == 1 {
                                 attn_token(w, &h, a, eng, kv, pos0, &cs, &sn, xq.view(), &mut x)?;
                             } else {
-                                crate::attn::attn_block(w, &h, a, eng, kv, pos0, &xn, xq.view(), &mut x, n)?;
+                                crate::attn::attn_block(
+                                    w,
+                                    &h,
+                                    a,
+                                    eng,
+                                    kv,
+                                    pos0,
+                                    block_planes.as_deref(),
+                                    &xn,
+                                    xq.view(),
+                                    &mut x,
+                                    n,
+                                )?;
                             }
                             lap(&mut p.attn, &mut tm);
                         }
@@ -1957,8 +2179,9 @@ impl crate::pipe::Worker for Model {
         self.w.cache.as_ref().map(|c| c.stats())
     }
     fn usage_flush(&self) {
-        if let Some(c) = &self.w.cache {
-            c.usage_flush();
+        match &self.w.cache {
+            Some(c) => c.usage_flush(),
+            None => crate::npu::usage_flush(&self.w, self.h.n_layer, self.h.n_expert),
         }
     }
 }

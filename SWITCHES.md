@@ -40,9 +40,6 @@ The switches are read once, when the program starts, so changing one means start
 | `TORC_LARGE_LAYERS` | setting | `a-b`: TORC_EXPERTS_LARGE copies only layers a..b (a two-machine Inkling's share; the rest stay untouched in the mapping) |
 | `TORC_INK_WAVE` | development | Inkling: `0` runs a prompt block's experts one at a time instead of as one wave (same bits) |
 | `TORC_INK_RING` | development | Inkling: `0` keeps every position in the sliding-window layers' cache; by default they keep a ring of their window plus 5,120 positions (same bits; going back to a saved mark further than that reads the prompt again). Off with `TORC_GPU_ATTN` |
-| `TORC_INK_CACHE_CHECKPOINTS` | setting | retain local Inkling prompt checkpoints so edits near the end can reuse earlier blocks (off by default) |
-| `TORC_CACHE_TAIL` | setting | one machine, Qwen format: also keep a state this many tokens before the prompt's end, so a rewritten last turn reuses it (off by default) |
-| `TORC_CACHE_TRACE` | development | Qwen format: log each cache candidate's length and matching prefix, and the source used |
 | `TORC_KV` | development | the attention cache's format: `f32`, `16` (sixteen-bit integers, a scale a row) or `8` (int8, a scale a row). Inkling (on the shared engine, fattn.rs, with its bias by distance and per-token sink): default `8` (`f32` keeps the numbers as computed, for a reference or a GPU path to match). The Qwen family: replaces its default (int8; sixteen bits for qwen4exp); not deepseek2. An f32 cache keeps attention on the CPU (the GPU tier takes 8 and 16) |
 | `TORC_GEMM_MIN`, `TORC_PACKED_MIN`, `TORC_GEMM_IQ4` | development | from how many vectors the packed matrix kernels take over; `TORC_GEMM_IQ4=0` keeps x86 IQ4_NL on the row kernels |
 | `TORC_MULTI`, `TORC_GROUPED`, `TORC_GROUPED_MAX` | development | multi-vector and grouped expert products |
@@ -62,9 +59,13 @@ The switches are read once, when the program starts, so changing one means start
 | `TORC_Q6_MIN` | development | from how many vectors Q6_K uses the matrix kernel |
 | `TORC_VNNI`, `TORC_X86_WIDE`, `TORC_X86_PF_BLOCKS` | setting: `TORC_X86_PF_BLOCKS`; the rest development | x86 kernel choices (`TORC_VNNI=0`: no VNNI, in either its AVX or its AVX-512 form); software prefetch distance in blocks (default 16, `0` off) |
 | `TORC_GDN`, `TORC_REC_ROWS` | development | `0` uses the portable DeltaNet step; state rows per recurrence item |
+| `TORC_GDN_CHUNK` | development | KDA chunked-recurrence chunk in tokens (`0`, off: the sequential step, which is what a run reads by default; 32 the measured chunk; not bit-identical) |
 | `TORC_MOE_DRC`, `TORC_MOE_GRC`, `TORC_MOE_JG` | development | row chunking of the expert products |
-| `TORC_HC_TILE`, `TORC_HC_FUSEQ`, `TORC_MIX`, `TORC_MIX_KB`, `TORC_MIX_SPLIT`, `TORC_MIX_MM` | setting: `TORC_MIX_MM`; the rest development | hyper-connection (Flash Next) mixer kernels and tiling; `TORC_MIX_MM=1`: a prompt's mixer products with SMMLA (ARM with i8mm) |
-| `TORC_QSA_GATHER` | development | `0` turns the decode gather of the attention off |
+| `TORC_HC_TILE`, `TORC_HC_FUSEQ`, `TORC_MIX`, `TORC_MIX_KB`, `TORC_MIX_SPLIT`, `TORC_MIX_MM`, `TORC_MIX_TOKEN_MAJOR`, `TORC_MIX_X86_ROWS` | setting: `TORC_MIX_MM`; the rest development | hyper-connection (Flash Next) mixer kernels and tiling; `TORC_MIX_MM=0`: a prompt's mixer products without SMMLA (on by default on ARM with i8mm, same bits); `TORC_MIX_TOKEN_MAJOR=0`: a prompt's mixer items row chunk first (the old order); `TORC_MIX_X86_ROWS=0`: one dot a (row, vector) on x86-64 instead of the rows kernel for a prompt (same bits) |
+| `TORC_HC_X86` | development | `0` keeps qwen4exp's bf16 products (mixers, indexer, n-gram) on the portable loop on x86-64 instead of the AVX2 one (same bits) |
+| `TORC_HC_X86_F64`, `TORC_HC_TILE23` | development | `0` turns off the f64 multiply-adds of a prompt's bf16 mixer products on x86-64 (the f32 products widened instead), or the two-rows-by-three-tokens tiles on ARM (one row by four tokens instead): same bits either way |
+| `TORC_QSA_GATHER` | development | `0` turns the QSA gather of the attention off (decode tokens and prompt blocks) |
+| `TORC_QSA_GATHER_BLOCK` | development | `0` keeps prompt blocks on the dense scores with the mask (the decode gather stays on) |
 | `TORC_ATTN_FAST` | setting | `1`: attention scores over each query rounded to sixteen bits, an exact integer sum against the keys: faster at long context, and no longer bit-identical to the default (the scores differ by about 3e-5 of the largest). Off by default. For models with an 8-bit cache and heads of up to 256 |
 | `TORC_ATTN_SMMLA`, `TORC_ATTN_SMMLA_MIN` | setting: `TORC_ATTN_SMMLA`; the rest development | packed fast scores on ARM with i8mm (with `TORC_ATTN_FAST=1`): a page goes to matrix order once for the item and the scores run on the matrix units, the same sums and the same bits; `TORC_ATTN_SMMLA=0` takes the dot kernels; the minimum is the fewest slots an item needs for the pack to pay (default 64) |
 | `TORC_ATTN_F32`, `TORC_ATTN_F32_MIN`, `TORC_ATTN_TILE`, `TORC_ATTN_TILE_MIN`, `TORC_ATTN_ROWS2` | setting: `TORC_ATTN_TILE`; the rest development | attention page conversion to f32 and tiling (the tiled path: ARM only, on by default for the Qwen3.6-35B's architecture, `TORC_ATTN_TILE=0` or `1` to choose) |
@@ -75,6 +76,15 @@ The switches are read once, when the program starts, so changing one means start
 | Switch | Kind | What it does |
 |---|---|---|
 | `TORC_CACHE_MB` | setting | expert cache budget (`0` off; a size streams the experts through a cache of that size, even for a file that fits; by default on when the file does not fit in memory) |
+| `TORC_INK_CACHE_CHECKPOINTS` | setting | retain local Inkling prompt checkpoints (off) |
+| `TORC_THINK_BUDGETS`, `TORC_THINK_LOW`, `TORC_THINK_MEDIUM` | setting | limit Inkling and Qwen reasoning blocks (off) |
+| `TORC_PROMPT_PROGRESS` | setting | stream prompt counts for Inkling and Qwen chat completions (off) |
+| `TORC_QWEN_STREAM_CALLS` | setting | stream Qwen tool arguments during generation (off) |
+| `TORC_INKLING_STREAM_CALLS` | setting | stream Inkling tool arguments during generation (off) |
+| `TORC_TEST_IMAGE`, `TORC_VISION_OUT`, `TORC_VISION_PROF` | development | Inkling vision debugging and fixture output |
+| `TORC_VISION_TOKENS` | setting | Inkling vision image token limit |
+| `TORC_CACHE_TAIL` | setting | one-machine Qwen: retain a checkpoint this many tokens before the prompt end |
+| `TORC_CACHE_TRACE` | development | log Qwen prompt-cache candidates and the selected source |
 | `TORC_MAPLESS` | setting | `0` keeps the model file mapped while the expert cache streams from it. By default the load copies the other tensors out and drops the mapping, because Windows slows every read of a file that is still mapped. A shard (`<model>.layers`) and `TORC_NPU=pure` keep the mapping. A mapless load doesn't warm the model first (`TORC_WARM` is ignored) |
 | `TORC_ROW_CACHE` | setting | after a mapless load, how many rows of Flash Next's n-gram table are kept in memory once read from the file (default 1048576) |
 | `TORC_CACHE_LAYERS` | setting | `a-b`: the layers this machine loads ahead (expert cache warm set, NPU hot experts); on two machines each one's own half by default ([TWO-BOX.md](TWO-BOX.md)) |
@@ -104,7 +114,7 @@ The switches are read once, when the program starts, so changing one means start
 | `TORC_NPU_MIN_N`, `TORC_NPU_BLOCK`, `TORC_NPU_GROUP` | development | smallest block for the NPU; longest block per graph; layers per buffer (Gemma 4 whole on the NPU) |
 | `TORC_NPU_DEV`, `TORC_NPU_BUF_MB` | development | the ggml device to open, by name (default `HTP0`); the largest NPU weight buffer in MiB (default 256 on Linux, `0` one buffer, the Windows default) |
 | `TORC_NPU_MAX_MB` | development | the most weight bytes to put on the NPU, in MiB (default `0`, no limit): what is past it stays on the CPU. For a Linux driver that maps the NPU's buffers inside a small address window |
-| `TORC_NPU_PROFILE`, `TORC_NPU_HOT`, `TORC_NPU_HOT_MIN`, `TORC_NPU_PAD` | setting: `TORC_NPU_PROFILE`, `TORC_NPU_HOT`; the rest development | hot experts on the NPU: a usage file to take them from (default on one machine: the one this machine keeps for the model), how many a layer (16, or 32 on one machine with the Qwen3.6-35B and the other Qwen3.5 / 3.6 MoE models when the whole model fits with 8 GB to spare; `0` none) |
+| `TORC_NPU_PROFILE`, `TORC_NPU_HOT`, `TORC_NPU_HOT_MIN`, `TORC_NPU_PAD` | setting: `TORC_NPU_PROFILE`, `TORC_NPU_HOT`; the rest development | hot experts on the NPU: a usage file to take them from (default: the one this machine keeps for the model, on one machine or two), how many a layer (16, or 32 on one machine with the Qwen3.6-35B and the other Qwen3.5 / 3.6 MoE models when the whole model fits with 8 GB to spare; `0` none) |
 | `TORC_NPU_ASYNC`, `TORC_NPU_GUIDED`, `TORC_NPU_WARM`, `TORC_NPU_Q8`, `TORC_NPU_HEAD`, `TORC_NPU_HELPER_PRIO` | development | scheduling and form of the NPU work |
 | `TORC_NPU_SHARED` | development | `0` keeps the shared expert on the CPU |
 
@@ -137,11 +147,21 @@ The switches are read once, when the program starts, so changing one means start
 | `TORC_STATUS_NAMES` | setting | names for addresses on the status page, as `192.0.2.10=desk, 192.0.2.11=laptop`; an address not listed is shown as it is |
 | `TORC_HOST` | setting | the address the server listens on (default: this machine only). Set `TORC_API_KEY` whenever it opens the server to a network |
 | `TORC_API_KEY` | setting | the key another machine's requests must carry, as `Authorization: Bearer` or `x-api-key`. This machine's requests never need it |
+| `TORC_CANCEL_ON_CLOSE` | setting | `0`: a request whose client closes the connection is served to the end anyway. By default the server looks between prompt blocks, and every few tokens of a reply, and stops once the client has gone (what is read of the prompt is kept for a request that comes back with it). As llama-server does, a client that closes only its sending side and waits for the reply looks gone too; such a client needs `0` |
 | `TORC_IDLE_SAVE`, `TORC_IDLE_SAVE_MIN` | setting | seconds without a request before the current chat's state is saved (default 60, `0` never); the fewest prompt tokens a one-message chat needs to be saved then (default 8192) |
 | `TORC_MARKS`, `TORC_MARK_DIR` | setting | saved conversation states kept per machine (default 16) |
 | `TORC_TOKENIZER`, `TORC_VOCAB_MAP`, `TORC_NGRAM_IDMAP` | setting | a vocabulary-sliced model's original tokenizer and id maps |
 | `TORC_HEAD` | setting | changes output: Gemma 4's output head at load (default `q4_0`; `q8_0`, or `file` for the file's own head) |
 | `TORC_TUNE_LENS`, `TORC_TUNE_TEXT` | setting | torc-tune's prompt lengths and text |
+
+## Pictures (the mmproj tower)
+
+| Switch | Kind | What it does |
+|---|---|---|
+| `TORC_MMPROJ` | setting | the vision projector (`mmproj-*.gguf`) a `torc-server` loads beside its model: requests may then carry pictures, as an OpenAI `image_url` part holding a `data:` URL. Without it a request with a picture is answered with 400, and a text-only request is served exactly as before |
+| `TORC_VIT_GELU` | development | the picture tower's gelu: `tanh` (what the reference graph runs) by default, `erf` to compare against the exact curve |
+| `TORC_VIT_MAX_TOKENS` | setting | the most prompt tokens one picture may cost (1024 by default): the ceiling that shrinks a large upload before the tower sees it. Raise it on a server whose context can hold a document page or a wide screenshot at full size |
+| `TORC_VIT_DEEPSTACK` | development | `0`: the tower's deepstack planes are left out of the language model's layers, so the same picture is answered from the merger's rows alone (Qwen3-VL: projectors at tower blocks 8/16/24, added after language layers 0/1/2) |
 
 ## Diagnostics
 
@@ -153,13 +173,7 @@ The switches are read once, when the program starts, so changing one means start
 | `TORC_TRACE_ROUTES` | diagnostic | `1`: each token's best six experts with their router logits |
 | `TORC_ROUTER_F32` | diagnostic | `1`: router logits from an f32 copy of the router, a test of the fp16 copy's rounding (changes the bits) |
 | `TORC_BENCH_NT`, `TORC_BENCH_OFF` | diagnostic | the kernel benches in `kernels/tests`: threads, and the first CPU they are pinned from |
-| `TORC_MMPROJ`, `TORC_VISION_TOKENS` | setting | images in requests (Qwen3.6-35B-A3B and kin; Inkling 2 with its `inkling2v` projector, fork addition): the model's vision projector (`mmproj-*.gguf`, `qwen3vl_merger` or `inkling2v`); the most rows one image may take (default 576, each 32 x 32 pixels of the picture; the cost grows with the square). Off unless `TORC_MMPROJ` is set |
-| `TORC_VISION_PROF`, `TORC_TEST_IMAGE`, `TORC_VISION_OUT` | development | the vision tower's time per phase after each image; an image and a rows file for the `vision_probe` test (`cargo test --release -p torc-model --lib vision_probe -- --ignored --nocapture`, with `TORC_MMPROJ`), which times the tower and compares its rows with the saved ones |
 | `TORC_METRICS` | diagnostic | server per-request timings |
-| `TORC_THINK_BUDGETS`, `TORC_THINK_LOW`, `TORC_THINK_MEDIUM` | setting | limit Inkling and Qwen reasoning blocks (off); low and medium caps default to 256 and 1536 tokens |
-| `TORC_PROMPT_PROGRESS` | setting | stream prompt counts for Inkling and Qwen chat completions (off) |
-| `TORC_QWEN_STREAM_CALLS` | setting | stream Qwen tool arguments during generation (off) |
-| `TORC_INKLING_STREAM_CALLS` | setting | stream Inkling tool arguments during generation (off) |
 | `TORC_ROUTES`, `TORC_NPU_PROFILE_OUT` | diagnostic | write every call's expert routes; write a usage file of expert counts |
 | `TORC_PLANLOG`, `TORC_DRAFT_LOG`, `TORC_NPU_VERBOSE` | diagnostic | drafting planner and drafter logs; NPU detail |
 | `TORC_MTP_FILLHASH` | diagnostic | hash of the MTP fill, for checking it |

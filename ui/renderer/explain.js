@@ -41,8 +41,8 @@ window.EXPLAIN = {
   TORC_NPU_DIR: 'Where the ggml build for the NPU is. The NPU path needs it, and GUIDE.md says how to get it.',
   TORC_GEMMA_NPU: 'Which parts of a Gemma model go to the NPU.',
   TORC_NPU_PROFILE:
-    'A usage file to take the NPU’s hot experts from. On one machine you don’t need it: the engine ' +
-    'learns which experts your work uses most and gives those to the NPU from the next time the model loads.',
+    'A usage file to take the NPU’s hot experts from. You don’t need it: the engine learns which experts ' +
+    'your work uses most and gives those to the NPU from the next time the model loads, on one machine or two.',
   TORC_NPU_HOT:
     'How many hot experts a layer the NPU gets. 16 by default (32 for the Qwen3.6-35B on one machine with ' +
     'memory to spare), 0 for none.',
@@ -71,7 +71,9 @@ window.EXPLAIN = {
     'Fast attention: set 1 and long prompts read faster. It should stay accurate (its scores differ from the ' +
     'default by about 3e-5 of the largest), but I’m still testing it, so it’s off by default and replies ' +
     'can differ a little from the default’s.',
-  TORC_MIX_MM: 'For Flash Next models on ARM with i8mm. Set 1 and a prompt’s mixer products use SMMLA. Prompts only.',
+  TORC_MIX_MM:
+    'For Flash Next models on ARM with i8mm. On by default: a prompt’s mixer products use SMMLA, with the same ' +
+    'results. Set 0 to turn it off.',
   TORC_X86_PF_BLOCKS: 'On x86, how far ahead the kernels prefetch, in blocks. 16 by default, 0 turns it off.',
   TORC_LARGE_PAGES:
     'Large pages for the expert cache. On by default on Windows, where your account needs the "Lock ' +
@@ -120,6 +122,10 @@ window.EXPLAIN = {
   TORC_PIPE_BIND:
     'On a worker: the address it listens on. By default that’s every interface, and a worker has no ' +
     'authentication, so on a shared network set it to the address of the link between your two machines.',
+  TORC_CANCEL_ON_CLOSE:
+    'When a client hangs up or presses Stop, the server stops working on its request, even while it is still ' +
+    'reading a long prompt, and keeps what it has read for when the same prompt comes back. 0 serves every ' +
+    'request to the end instead, for a script that closes its side of the connection and then waits for the reply.',
   TORC_IDLE_SAVE:
     'After this many seconds without a request the server saves the current chat’s state to disk, so a ' +
     'restart comes back to it without reading the prompt again. 60 by default, 0 for never.',

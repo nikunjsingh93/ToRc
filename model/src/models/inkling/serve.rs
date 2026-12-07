@@ -185,15 +185,15 @@ impl Serve for Engine {
         mut progress: Option<&mut crate::serve::PromptProgress<'_>>,
     ) -> format::Result<Reply> {
         let mut ids = self.tok.encode(&prompt(c, &self.tok), true)?;
-        let images = crate::vision::images_of(&c.msgs)?;
+        let images = crate::legacy_vision::images_of(&c.msgs)?;
         if !images.is_empty() {
             let (tower, pad) =
                 self.tower.as_ref().ok_or_else(|| format::Error("Inkling vision is unavailable".into()))?;
             let rows = images
                 .iter()
-                .map(|image| tower.embed(image, crate::vision::max_rows()))
+                .map(|image| tower.embed(image, crate::legacy_vision::max_rows()))
                 .collect::<format::Result<Vec<_>>>()?;
-            ids = crate::vision::expand(&ids, *pad, &rows)?;
+            ids = crate::legacy_vision::expand(&ids, *pad, &rows)?;
         }
         if ids.is_empty() {
             return Err(format::Error("the prompt could not be tokenized".into()));
@@ -407,8 +407,8 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
         name,
         // TORC_BLOCK, else the tune file's (torc-tune), else Inkling's rule: 512 on one machine, 256 on two (Ink::load)
         block: crate::tune::block().min(BLOCK_MAX),
-        cache_checkpoints: false,
         pipe: None,
+        cache_checkpoints: false,
         kept: 0,
         timed: (0, 0.0, 0.0, 0, 0.0),
         replies: 0,
@@ -421,22 +421,21 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
             eprintln!("{}", er.0);
             std::process::exit(1)
         });
+        // saved chats on disk: on one machine (a pipeline worker's half of the state is not saved with them)
         e.cache_checkpoints = e.pipe.is_none() && crate::switches::on("TORC_INK_CACHE_CHECKPOINTS");
         if let Some(path) = crate::switches::get("TORC_MMPROJ") {
             match (e.pipe.is_none(), e.tok.find(super::chat::IMAGE), super::vision::Tower::open(&path)) {
                 (true, Some(pad), Ok(tower)) if tower.out_dim() == e.m.h.d_model => {
                     e.tower = Some((tower, pad));
-                    crate::vision::set_enabled(true);
+                    crate::legacy_vision::set_enabled(true);
                     eprintln!("torc-server: Inkling vision on ({path})");
                 }
                 (_, _, Err(error)) => eprintln!("torc-server: Inkling vision: {error}"),
                 _ => eprintln!("torc-server: Inkling vision needs a matching projector and one machine"),
             }
         }
-        // saved chats on disk: on one machine (a pipeline worker's half of the state is not saved with them) and
-        // without the GPU tier (whose 16-bit copy of the keys and values a load would not refill)
         e.saved = crate::chat::saved::Saved::new(
-            e.pipe.is_none() && e.tower.is_none() && e.m.saves_whole_state(),
+            e.pipe.is_none() && e.tower.is_none(),
             &e.m.w.file.header.model_id,
             "inkling2",
         );

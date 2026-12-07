@@ -10,8 +10,7 @@ ToRc is a CPU-first inference engine for mixture-of-experts language models, wri
 Upstream's README.md, GUIDE.md, SPEC.md, SWITCHES.md, AUTOTUNE.md and CONTRIBUTING.md describe the engine.
 
 This fork (https://github.com/nikunjsingh93/ToRc) runs ToRc as the local backend for JoltDesk on a Snapdragon X2 Elite
-Extreme laptop (Windows 11 ARM64, 48 GB). **The working branch is `codex/upstream-joltdesk`**: upstream v0.1.9 plus the
-JoltDesk features below, the Auto-tune commits cherry-picked from v0.1.10, and Qwen4-35B-A3B support. It lives in a git worktree at
+Extreme laptop (Windows 11 ARM64, 48 GB). **The working branch is `codex/upstream-joltdesk`**: upstream v0.1.12 combined with the JoltDesk features and Qwen4/Inkling image support. It lives in a git worktree at
 `target/upstream-v019/` inside the main checkout; the fork's `main` on GitHub is kept equal to it (fast-forwarded after each push), while the local `main` in the main checkout is stale (upstream v0.1.5).
 The earlier `custom` branch (own Inkling code, Ternary Bonsai/Hadamard, NVFP4) was deleted on 2026-12-02; see the
 HANDOFF for where it survives.
@@ -78,7 +77,7 @@ Run from `target/upstream-v019` (PowerShell, `%USERPROFILE%\.cargo\bin` on PATH)
 
 ## Decisions
 
-- Cherry-pick, do not merge, upstream releases while this branch carries its own vision code: the v0.1.10 merge conflicted in
+- Historical decision before v0.1.12: cherry-pick upstream releases while this branch carried its own vision code: the v0.1.10 merge conflicted in
   eight files (below). Take release changes that matter for speed, one commit at a time.
 - Every fork addition stays off by default behind a documented switch (upstream's CONTRIBUTING rule); support for
   a new model's files is not a switch.

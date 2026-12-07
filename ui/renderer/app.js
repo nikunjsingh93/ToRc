@@ -27,6 +27,7 @@ async function start() {
   // the engine has stopped by itself
   torc.on('state', () => {
     S.loaded = null;
+    S.vision = false;
     S.asWorker = false;
     setStatus('The engine stopped. Settings has its log', false);
     render();
@@ -38,6 +39,7 @@ async function start() {
   $('btnSettings').onclick = openSettings;
   $('btnSend').onclick = () => (S.busy ? torc.stop() : send());
   $('btnAttach').onclick = async () => attachPaths(await torc.pick('text'));
+  $('btnImage').onclick = async () => attachImages(await torc.pick('image'));
   $('btnThink').onclick = () => {
     // gpt-oss reasons at a chosen effort rather than on or off: the button steps through its three levels
     if (isOss()) {

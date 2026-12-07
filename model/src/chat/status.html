@@ -379,16 +379,23 @@ function draw(d) {
     : "";
   $("engine").innerHTML = [lay, d.n_ctx && `context ${num(d.n_ctx)}`].filter(Boolean).join(" &middot; ");
   const running = !!live.busy;
+  // a picture in front of the prompt: the tower reads it before a single prompt token exists, so through those
+  // seconds every prompt counter is legitimately zero and the badge would otherwise claim a reply is being written
+  const vision = running && (live.vision_pictures || 0) > 0;
   const badge = $("state");
   badge.className = "badge" + (running ? " busy" : "");
   badge.textContent = running
-    ? (live.prompt_tokens
-        ? `reading ${num(live.prompt_done)}/${num(live.prompt_tokens)}`
-        : `writing ${num(live.decoded)} tokens`)
+    ? (vision
+        ? (live.vision_layers
+            ? `vision ${num(live.vision_layer)}/${num(live.vision_layers)}`
+            : `vision: decoding`)
+        : live.prompt_tokens
+          ? `reading ${num(live.prompt_done)}/${num(live.prompt_tokens)}`
+          : `writing ${num(live.decoded)} tokens`)
     : "idle";
   // a reply that has started writing has no prompt left to read, which is why the two are told apart by the
   // prompt counter rather than by a state the server would have to keep for itself
-  const prefill = running && live.prompt_tokens > 0;
+  const prefill = running && !vision && live.prompt_tokens > 0;
   // the rate of the block being read is the server's own measurement, and it is the number that tells a reader
   // whether this prefill is going well right now. Under it, the average since this prompt's first block ended, both
   // ends of which the engine measured: tokens over seconds would keep counting seconds between two blocks and sag
@@ -414,10 +421,13 @@ function draw(d) {
   // a prompt's reading speed: the tokens read over the seconds reading them, the figure the API's timings give
   const readRate = (r) => (r ? rate(r.prompt, r.prompt_seconds) : 0);
   const lastRead = readRate(last);
-  // the graphs take a sample while the server is busy, and one more as it stops, so a run ends on its line at 0
+  // the graphs take a sample while the server is busy, and one more as it stops, so a run ends on its line at 0.
+  // The tower's seconds are the one exception: neither reading nor writing happens in them, and a sample of 0 would
+  // draw a rate that fell to nothing where the truth is a rate that was never measurable. The clock still runs, so
+  // the gap takes its real width at the right-hand end of the plot.
   const was = wasBusy;
   tick(running);
-  if (running || was) { push("read", read); push("write", write); }
+  if ((running && !vision) || was) { push("read", read); push("write", write); }
   $("read").textContent = read ? `${num(read, 1)} tok/s` : "–";
   // a rate that has not moved for minutes is shown dimmed rather than dropped: it is the speed the last block of
   // this prompt was read at, which is the best guess at the one being read, but it is not a number that is moving
@@ -439,11 +449,17 @@ function draw(d) {
   const pct = Math.min(100, donePct + (prefill && live.prompt_tokens > 0 ? (inside / live.prompt_tokens) * 100 : 0));
   // the track is never taken off the page. An empty one says nothing is being read, and a bar that appears and
   // disappears with each prompt moves the graph drawn under it
-  $("readfill").style.width = `${donePct.toFixed(1)}%`;
-  $("readpart").style.width = `${Math.max(0, pct - donePct).toFixed(1)}%`;
+  // through a picture the bar is the tower's own blocks, which is the only progress that phase has; the read part of
+  // the bar stays empty because no prompt token has been read yet, and saying so is why it is not filled
+  $("readfill").style.width = vision
+    ? `${(live.vision_layers ? (live.vision_layer / live.vision_layers) * 100 : 0).toFixed(1)}%`
+    : `${donePct.toFixed(1)}%`;
+  $("readpart").style.width = vision ? "0%" : `${Math.max(0, pct - donePct).toFixed(1)}%`;
   // the label names the measured part only: the second segment rests on layers costing the same each, and a number
   // printed under the bar is one the engine measured rather than one it inferred
-  $("readpct").textContent = prefill && live.prompt_tokens > 0 ? `${donePct.toFixed(1)} % read` : "";
+  $("readpct").textContent = vision
+    ? `${(live.vision_layers ? (live.vision_layer / live.vision_layers) * 100 : 0).toFixed(0)} % of the tower`
+    : (prefill && live.prompt_tokens > 0 ? `${donePct.toFixed(1)} % read` : "");
   // two lines, because that is what a glance at a running prompt takes: where the reading is, and whether it is going
   // at the rate the number above claims. Everything else the engine could say about this prompt - how long it has been
   // reading, how far inside the block the pass has got, how long is left - is true and is left out: a line that changes
@@ -451,7 +467,16 @@ function draw(d) {
   // height is
   // reserved so that nothing under them shifts. Until a prompt has had a second block reported there is no span to
   // name, and the dash says that better than a sentence about why not.
-  $("readsub").innerHTML = prefill
+  $("readsub").innerHTML = vision
+    ? `picture ${num(live.vision_current)} of ${num(live.vision_pictures)}`
+      + (live.vision_patches
+        ? ` · ${num(live.vision_patches)} patches → ${num(live.vision_tokens)} tokens<br>`
+          + `block ${num(live.vision_layer)} of ${num(live.vision_layers)}`
+          + (live.vision_seconds !== null ? ` · ${num(live.vision_seconds, 1)} s` : "")
+        // the bytes are decoded and resized before the tower's grid is known: the picture is named and its size is
+        // not, because a size the server has not measured is a size it would have to invent
+        : "<br>decoding, no tokens yet")
+    : prefill
     ? `${num(live.prompt_done)} of ${num(live.prompt_tokens)} tokens<br>`
       + (since ? `avg ${num(since, 1)} tok/s since the first block` : "–")
     : running ? "reading nothing"
@@ -462,7 +487,8 @@ function draw(d) {
         + `, read at ${num(lastRead, 1)} tok/s` : "idle");
   $("write").textContent = write ? `${num(write, 1)} tok/s` : "–";
   $("writesub").textContent = running
-    ? (prefill
+    ? (vision ? "nothing yet"
+      : prefill
         // "nothing yet" only stands until the server has answered something: after that the last reply's speed is a
         // real number about this server, and the sentence that explains why there is none is the worse filler
         ? (lastWrite ? `the last reply: ${num(last.output)} tokens at ${num(lastWrite, 1)} tok/s`

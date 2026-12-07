@@ -14,7 +14,7 @@
 //! and k weights are laid out at load so that their adjacent pairs land there, which leaves every dot product the
 //! reference's.
 
-use crate::vision::{ImageRows, add_into, bf16, f16, linear_16, linear_f32, register};
+use crate::legacy_vision::{ImageRows, add_into, bf16, f16, linear_16, linear_f32, register};
 use format::gguf::Gguf;
 use format::meta::Meta;
 use format::{Result, err};
@@ -44,7 +44,7 @@ fn dot4x4(a: [&[f32]; 4], b: [&[f32]; 4], len: usize) -> [[f32; 4]; 4] {
         core::array::from_fn(|r| core::array::from_fn(|c| vaddvq_f32(acc[r][c])))
     }
     #[cfg(not(target_arch = "aarch64"))]
-    core::array::from_fn(|r| core::array::from_fn(|c| kernels::ops::dot_f32(&a[r][..len], &b[c][..len])))
+    core::array::from_fn(|r| core::array::from_fn(|c| kops::dot_f32(&a[r][..len], &b[c][..len])))
 }
 
 struct Block {
@@ -92,7 +92,7 @@ fn gelu_erf(x: f32) -> f32 {
 }
 
 fn layer_norm(x: &[f32], d: usize, w: &[f32], b: &[f32], eps: f32, out: &mut [f32]) {
-    crate::vision::par_pieces(out, 16 * d, &|off, piece| {
+    crate::legacy_vision::par_pieces(out, 16 * d, &|off, piece| {
         for (xr, or) in x[off..off + piece.len()].chunks_exact(d).zip(piece.chunks_exact_mut(d)) {
             let mean = xr.iter().map(|&v| v as f64).sum::<f64>() / d as f64;
             let var = xr.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / d as f64;
@@ -395,7 +395,9 @@ impl Tower {
             add_into(&mut x, &tmp);
             layer_norm(&x, d, &b.ln2.0, &b.ln2.1, self.eps, &mut xn);
             linear_16(&xn, rows, d, &b.up.0, self.wty, self.ffn, &b.up.1, &mut mid);
-            crate::vision::par_pieces(&mut mid, 1 << 14, &|_, piece| piece.iter_mut().for_each(|v| *v = gelu_erf(*v)));
+            crate::legacy_vision::par_pieces(&mut mid, 1 << 14, &|_, piece| {
+                piece.iter_mut().for_each(|v| *v = gelu_erf(*v))
+            });
             linear_16(&mid, rows, self.ffn, &b.down.0, self.wty, d, &b.down.1, &mut tmp);
             for (i, v) in tmp.iter_mut().enumerate() {
                 *v *= b.ls2[i % d];
@@ -418,7 +420,9 @@ impl Tower {
         let nm = mw * mh;
         let mut h1 = vec![0.0f32; nm * md];
         linear_16(&merged, nm, md, &self.mm1, self.wty, md, &vec![0.0; md], &mut h1);
-        crate::vision::par_pieces(&mut h1, 1 << 14, &|_, piece| piece.iter_mut().for_each(|v| *v = gelu_erf(*v)));
+        crate::legacy_vision::par_pieces(&mut h1, 1 << 14, &|_, piece| {
+            piece.iter_mut().for_each(|v| *v = gelu_erf(*v))
+        });
         let mut out = vec![0.0f32; nm * self.out_dim];
         linear_16(&h1, nm, md, &self.mm2, self.wty, self.out_dim, &vec![0.0; self.out_dim], &mut out);
         Ok(ImageRows { mh, mw, dim: self.out_dim, rows: out })
@@ -428,7 +432,7 @@ impl Tower {
     /// them). Scaled down, keeping its proportions, only when its rows would pass `max_rows`.
     pub fn embed(&self, bytes: &[u8], max_rows: usize) -> Result<Vec<u32>> {
         let hash = *blake3::hash(bytes).as_bytes();
-        if let Some(ids) = crate::vision::known(hash) {
+        if let Some(ids) = crate::legacy_vision::known(hash) {
             return Ok(ids);
         }
         let img = image::load_from_memory(bytes).map_err(|e| format::Error(format!("image: {e}")))?;
@@ -447,7 +451,7 @@ impl Tower {
         }
         let a = self.patch * self.merge;
         let rows_of = |w: usize, h: usize| w.div_ceil(a) * h.div_ceil(a);
-        let max_rows = max_rows.clamp(1, crate::vision::MAX_ROWS);
+        let max_rows = max_rows.clamp(1, crate::legacy_vision::MAX_ROWS);
         let rgb = if rows_of(w, h) > max_rows {
             let s = (max_rows as f64 / rows_of(w, h) as f64).sqrt();
             let (mut tw, mut th) = (((w as f64 * s) as usize).max(1), ((h as f64 * s) as usize).max(1));

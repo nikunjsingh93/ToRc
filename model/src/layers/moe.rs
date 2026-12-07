@@ -1035,15 +1035,18 @@ pub struct MoeLayer {
     /// ernie4_5-moe: a per-expert bias (exp_probs_b) added to the probabilities to choose the experts only; the
     /// weights stay the unbiased probabilities, renormalised (llama.cpp build_moe_ffn's selection_probs)
     pub sel_bias: Option<Vec<f32>>,
+    /// bailingmoe3 grouped routing: contiguous groups of n_expert/n_groups experts; only the `group_used` groups
+    /// whose top-2 biased probs sum highest stay eligible for the expert top-k (n_groups: 0 disables this)
+    pub n_groups: usize,
+    pub group_used: usize,
     /// deepseek2 (GLM-4.7-Flash): sigmoid gating instead of the softmax. Each expert's probability is the sigmoid of
     /// its logit; the k largest (with sel_bias) are taken, their probabilities renormalised when `norm_w`, then
     /// multiplied by `w_scale` (llama.cpp build_moe_ffn, LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID)
     pub sigmoid: bool,
     pub norm_w: bool,
     pub w_scale: f32,
-    /// the router also kept in f32, and the logits taken from it instead of the fp16 copy: a qwen4exp file with an F32
-    /// router (use_f32_router), or TORC_ROUTER_F32=1 (a test of what the fp16 rounding does to the expert choice);
-    /// empty otherwise
+    /// TORC_ROUTER_F32=1: the router also kept in f32, and the logits taken from it instead of the fp16 copy (a test of
+    /// what the fp16 rounding does to the expert choice; empty otherwise)
     pub router32: Vec<f32>,
 }
 
@@ -1066,21 +1069,15 @@ fn logits_f32(ly: &MoeLayer, xn: &[f32], dm: usize, ne: usize, n: usize, logits:
 }
 
 impl MoeLayer {
-    /// qwen4exp: a file that stores the router in F32 (Qwen4) has it multiplied in f32, over the mix as it is, as
-    /// llama.cpp does; a BF16 router (Flash Next) keeps the fp16 copy over the bf16 mix.
-    pub fn use_f32_router(&mut self, w: &Weights) -> Result<()> {
-        let r = w.layer(self.layer, "ffn_gate_inp.weight")?;
-        if r.t.ty == 0 {
-            self.router32 = r.f32s()?;
-        }
-        Ok(())
-    }
-
     pub fn load(w: &Weights, l: u32, group: u32) -> Result<MoeLayer> {
         if w.tensor(&format!("blk.{l}.ffn_gate_inp.weight")).is_none() && w.layer_experts(group).n_expert == 1 {
             // qwen35's dense FFN layers have no router: the FFN runs as a single expert behind an all-zero router, and
-            // a softmax over one logit is exactly 1, so the expert's output passes through unscaled
-            let dm = w.need("token_embd.weight")?.shape().0;
+            // a softmax over one logit is exactly 1, so the expert's output passes through unscaled. A file without a
+            // token_embd (a dflash draft) takes the width from the pack's gate piece, which is d_model wide.
+            let dm = match w.tensor("token_embd.weight") {
+                Some(e) => e.shape().0,
+                None => w.layer_experts(group).pack.gate.cols as usize,
+            };
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             let router = vec![0 as RouterW; dm];
             #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -1095,6 +1092,8 @@ impl MoeLayer {
                 gelu: false,
                 expert_scale: None,
                 sel_bias: None,
+                n_groups: 0,
+                group_used: 0,
                 sigmoid: false,
                 norm_w: true,
                 w_scale: 1.0,
@@ -1135,6 +1134,8 @@ impl MoeLayer {
             gelu: false,
             expert_scale: None,
             sel_bias,
+            n_groups: 0,
+            group_used: 0,
             sigmoid: false,
             norm_w: true,
             w_scale: 1.0,
@@ -1417,10 +1418,43 @@ fn pick_sigmoid(r: &mut [f32], k: usize, ly: &MoeLayer) -> Vec<(usize, f32)> {
     for v in r.iter_mut() {
         *v = crate::ops::sigmoid(*v);
     }
-    let sel: Vec<f32> = match &ly.sel_bias {
+    let mut sel: Vec<f32> = match &ly.sel_bias {
         Some(b) => r.iter().zip(b).map(|(&p, &bb)| p + bb).collect(),
         None => r.to_vec(),
     };
+    if ly.group_used > 0 && ly.n_groups > 1 && sel.len().is_multiple_of(ly.n_groups) {
+        // llama.cpp build_moe_ffn (llama-graph.cpp:2416-2437): a group's score is the sum of its two best biased
+        // probs; all experts outside the group_used best groups (ties: lower group id kept) are masked out
+        let gs = sel.len() / ly.n_groups;
+        let mut score = vec![0.0f32; ly.n_groups];
+        for (g, w) in sel.chunks(gs).enumerate() {
+            let mut best = [f32::NEG_INFINITY; 2];
+            for &v in w {
+                if v > best[0] {
+                    best[1] = best[0];
+                    best[0] = v;
+                } else if v > best[1] {
+                    best[1] = v;
+                }
+            }
+            score[g] = best[0] + best[1];
+        }
+        let mut keep = vec![true; ly.n_groups];
+        if ly.group_used < ly.n_groups {
+            let mut order: Vec<usize> = (0..ly.n_groups).collect();
+            order.select_nth_unstable_by(ly.group_used - 1, |a, b| score[*b].total_cmp(&score[*a]).then(a.cmp(b)));
+            for g in &order[ly.group_used..] {
+                keep[*g] = false;
+            }
+        }
+        for (g, w) in sel.chunks_mut(gs).enumerate() {
+            if !keep[g] {
+                for v in w {
+                    *v = f32::NEG_INFINITY;
+                }
+            }
+        }
+    }
     let rank = |a: &usize, b: &usize| sel[*b].total_cmp(&sel[*a]).then(a.cmp(b));
     if !logits.is_empty() {
         // TORC_TRACE_ROUTES=1: the best six by selection score, with their logits
@@ -1600,9 +1634,9 @@ fn moe_tokens_inner(
         });
     }
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    let by_rows = ly.router32.is_empty() && (ly.hc || n < 32);
+    let by_rows = ly.hc || n < 32;
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    let by_rows = ly.router32.is_empty();
+    let by_rows = true;
     if by_rows {
         let lp = SyncPtr::new(&mut logits);
         pool::par_for(ne.div_ceil(8), &|i| {
@@ -1620,6 +1654,16 @@ fn moe_tokens_inner(
                             unsafe { *lp.at((t0 + i) * ne + e) = v };
                         }
                         t0 += 4;
+                    }
+                    // x86-64 with AVX2: eight tokens to a register, each lane dot_dbl_f16's own sum
+                    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+                    while t0 + 8 <= n {
+                        let xs = std::array::from_fn(|i| &xn[(t0 + i) * dm..(t0 + i + 1) * dm]);
+                        for (i, v) in crate::hc::x86::dot_dbl_f16_x8(row, xs).into_iter().enumerate() {
+                            // SAFETY: item i owns column e of every token's logits
+                            unsafe { *lp.at((t0 + i) * ne + e) = v };
+                        }
+                        t0 += 8;
                     }
                     for t in t0..n {
                         // SAFETY: item i owns column e of every token's logits
@@ -2593,6 +2637,19 @@ pub fn predict_experts(ly: &MoeLayer, xn: &[f32], k: usize) -> Vec<u32> {
         let (e0, e1) = (i * 16, (i * 16 + 16).min(ne));
         // SAFETY: item i owns logits e0..e1
         let out = unsafe { lp.slice(e0, e1 - e0) };
+        // x86-64 with AVX2: eight rows to a register, each lane dot_dbl_f16's own sum
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+        if ly.hc && e1 - e0 == 16 {
+            for h in 0..2 {
+                out[h * 8..h * 8 + 8].copy_from_slice(&crate::hc::x86::dot_dbl_f16_rows8(
+                    &ly.router,
+                    dm,
+                    e0 + h * 8,
+                    xn,
+                ));
+            }
+            return;
+        }
         for (j, e) in (e0..e1).enumerate() {
             let row = &ly.router[e * dm..(e + 1) * dm];
             // qwen4exp: its router's own sum (this is only a guess at which reads to start early, never part of the
@@ -2717,6 +2774,19 @@ pub fn moe_token_with(
             let e0 = i * 16;
             // SAFETY: item i owns router entries e0..e0 + 16
             let r = unsafe { rp.slice(e0, 16.min(ne - e0)) };
+            // x86-64 with AVX2: eight rows to a register, each lane dot_dbl_f16's own sum
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+            if ly.hc && r.len() == 16 {
+                for h in 0..2 {
+                    r[h * 8..h * 8 + 8].copy_from_slice(&crate::hc::x86::dot_dbl_f16_rows8(
+                        &ly.router,
+                        dm,
+                        e0 + h * 8,
+                        xn,
+                    ));
+                }
+                return;
+            }
             for (j, v) in r.iter_mut().enumerate() {
                 let e = e0 + j;
                 let row = &ly.router[e * dm..(e + 1) * dm];

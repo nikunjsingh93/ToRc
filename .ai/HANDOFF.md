@@ -1,5 +1,13 @@
 # Development Handoff
 
+## Update: upstream v0.1.12 integration
+
+The active worktree combines upstream v0.1.12 with JoltDesk progress, streamed tool calls, thinking budgets, Qwen tail checkpoints and Inkling checkpoint/vision support. Qwen4 uses upstream vision with image embedding, mRoPE and n-gram handling for hyper-connections. A new image invalidates prompt checkpoints because pad token IDs do not identify image contents.
+
+The Qwen4 launcher now uses `Qwen4-35B-A3B-UD-Q4_K_M-v0.1.12.torc`; both integrity checks passed and the prior conversion was deleted. The GPU-feature workspace build and release tests passed. Local text, red/blue image, streamed tool call, progress, and three-token reasoning-budget requests were checked for Qwen4; Inkling text, image, streaming, and budget requests were also checked. The Qwen4 launcher was checked with its NPU settings and 128k context.
+
+The 8 GiB-cache CPU short-prompt benchmark measured the integrated server at 24.0 and 23.9 write tokens/s; prior branch batches measured 17.3, 17.6, 17.9 and 16.4. These few noisy measurements are indicative only. Upstream release mixer changes were used; no separate new mixer kernel was implemented.
+
 ## Last Updated
 
 - Date: 2026-12-04

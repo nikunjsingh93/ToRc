@@ -129,6 +129,60 @@ fn dot_bf16_dbl_seg4_f64(wd: &[f64], xd: [&[f64]; 4], acc: &mut [[f64; 8]; 4]) {
     }
 }
 
+/// dot_bf16_dbl_seg4_f64 for two rows by three vectors: six dot products, each with its four accumulators kept as
+/// dot_bf16_dbl_n keeps them (the same lanes, added to in column order), so every one has the same bits. A row's
+/// columns serve three vectors and a vector's serve two rows, from registers: 20 loads for 24 multiply-adds, against
+/// 20 for 16 four vectors to one row. acc[r][t] carries row r and vector t between calls.
+#[cfg(target_arch = "aarch64")]
+fn dot_bf16_dbl_tile23(wd: [&[f64]; 2], xd: [&[f64]; 3], acc: &mut [[[f64; 8]; 3]; 2]) {
+    use core::arch::aarch64::*;
+    let len = wd[0].len();
+    assert!(len.is_multiple_of(8) && wd[1].len() == len && xd.iter().all(|v| v.len() >= len));
+    // SAFETY: NEON is baseline on aarch64, and the loads stay inside the wd and xd rows (i + 8 <= len)
+    unsafe {
+        let mut s = [[[vdupq_n_f64(0.0); 4]; 3]; 2];
+        for r in 0..2 {
+            for t in 0..3 {
+                for q in 0..4 {
+                    s[r][t][q] = vld1q_f64(acc[r][t].as_ptr().add(2 * q));
+                }
+            }
+        }
+        let (w0, w1) = (wd[0].as_ptr(), wd[1].as_ptr());
+        let (x0, x1, x2) = (xd[0].as_ptr(), xd[1].as_ptr(), xd[2].as_ptr());
+        let mut i = 0;
+        while i < len {
+            for q in 0..4 {
+                let o = i + 2 * q;
+                let (a, b) = (vld1q_f64(w0.add(o)), vld1q_f64(w1.add(o)));
+                let (u, v, w) = (vld1q_f64(x0.add(o)), vld1q_f64(x1.add(o)), vld1q_f64(x2.add(o)));
+                s[0][0][q] = vfmaq_f64(s[0][0][q], a, u);
+                s[0][1][q] = vfmaq_f64(s[0][1][q], a, v);
+                s[0][2][q] = vfmaq_f64(s[0][2][q], a, w);
+                s[1][0][q] = vfmaq_f64(s[1][0][q], b, u);
+                s[1][1][q] = vfmaq_f64(s[1][1][q], b, v);
+                s[1][2][q] = vfmaq_f64(s[1][2][q], b, w);
+            }
+            i += 8;
+        }
+        for r in 0..2 {
+            for t in 0..3 {
+                for q in 0..4 {
+                    vst1q_f64(acc[r][t].as_mut_ptr().add(2 * q), s[r][t][q]);
+                }
+            }
+        }
+    }
+}
+
+/// Whether a block's bf16 mixer products go two rows by three tokens to the step (dot_bf16_dbl_tile23) instead of one
+/// row by four tokens: the same sums either way. TORC_HC_TILE23=0 turns it off.
+#[cfg(target_arch = "aarch64")]
+fn tile23() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_HC_TILE23", "0"));
+    *ON
+}
+
 /// The end of a cut dot product: ((s0 + s1) + (s2 + s3)), lane 0 + lane 1, then the tail columns in order.
 #[cfg(target_arch = "aarch64")]
 fn dot_bf16_dbl_fin(acc: &[f64; 8], w: &[u16], x: &[f32], i: usize) -> f32 {
@@ -404,6 +458,16 @@ impl MixW {
     }
 }
 
+/// Whether a prompt's mixer products hand out their items token group first (the threads running at one time share a
+/// group of tokens, whose inputs then stay in cache while the matrix, a few MB, is read from L2 by each), instead of
+/// row chunk first (where they share rows, and every row chunk streams all the block's inputs again: tens of MB a
+/// chunk). Every item is the same call either way, so the bits are the same. TORC_MIX_TOKEN_MAJOR=0 turns it off.
+fn token_major() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| !crate::switches::is("TORC_MIX_TOKEN_MAJOR", "0"));
+    *ON
+}
+
 /// y[j][r] = row r . x[j] for n quantised input vectors (x is n x cols / 32 blocks) against a quantised mixer matrix,
 /// with the rows claimed in chunks over the pool.
 pub fn q_mm(w: &Weights, m: &MixW, x: &[kernels::mix::BlockX], y: &mut [f32], n: usize) {
@@ -443,16 +507,15 @@ fn q_mm_on(
     let nt = n.div_ceil(TB);
     // and each task's rows are walked in pieces of KB blocks against its TB inputs (kernels::mix::neon::rows), so the
     // inputs stay close in cache instead of being re-read from L2 for every row. TORC_MIX_KB=0 turns it off
-    #[cfg(target_arch = "aarch64")]
     static KB: std::sync::LazyLock<usize> =
         std::sync::LazyLock::new(|| crate::switches::num("TORC_MIX_KB").unwrap_or(16));
-    // TORC_MIX_MM=1 (ARM with FEAT_I8MM): a prompt's products with SMMLA, two rows and two tokens at a time, with the
-    // same bits (kernels::mix::neon::rows_mm). The tokens are paired up once here, over the pool, for every task. Not
-    // for a matrix of a few rows (the inject's 4) or a short block (an MTP check of 2 tokens), where pairing the inputs
-    // would cost more than the products
+    // ARM with FEAT_I8MM (TORC_MIX_MM=0 turns it off): a prompt's products with SMMLA, two rows and two tokens at a
+    // time, with the same bits (kernels::mix::neon::rows_mm). The tokens are paired up once here, over the pool, for
+    // every task. Not for a matrix of a few rows (the inject's 4) or a short block (an MTP check of 2 tokens), where
+    // pairing the inputs would cost more than the products
     #[cfg(target_arch = "aarch64")]
     static MM: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        crate::switches::on("TORC_MIX_MM") && std::arch::is_aarch64_feature_detected!("i8mm")
+        !crate::switches::is("TORC_MIX_MM", "0") && std::arch::is_aarch64_feature_detected!("i8mm")
     });
     #[cfg(target_arch = "aarch64")]
     let xi = (*MM && n >= 32 && rows >= 64).then(|| {
@@ -470,9 +533,35 @@ fn q_mm_on(
         });
         xi
     });
+    // x86-64 with AVX2: every input's planes widened to 16 bits once (kernels::mix::x86::widen), for x86::rows, which
+    // loads and widens each row's block once for all of a task's vectors. A lone token (a written one) keeps one dot a
+    // row, where there is nothing to share. TORC_MIX_X86_ROWS=0 keeps one dot a (row, vector) for a block too
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+    let xw = {
+        static ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| !crate::switches::is("TORC_MIX_X86_ROWS", "0"));
+        (*ON && n > 1).then(|| {
+            use kernels::mix::x86::WIDE;
+            let mut xw = crate::scratch::buf::<i16>("hc.mixwide", n * nb * WIDE);
+            let wp = SyncPtr::new(&mut xw[..]);
+            let one = |j: usize| {
+                // SAFETY: item j owns vector j's widened blocks
+                let o = unsafe { wp.slice(j * nb * WIDE, nb * WIDE) };
+                kernels::mix::x86::widen(&x[j * nb..(j + 1) * nb], o);
+            };
+            if n < 2 {
+                (0..n).for_each(one);
+            } else {
+                crate::pool::par_for(n, &one);
+            }
+            xw
+        })
+    };
     let yp = SyncPtr::new(y);
+    let nrc = rows.div_ceil(chunk);
+    let tm = token_major();
     let one = |i: usize| {
-        let (ci, tj) = (i / nt, i % nt);
+        let (ci, tj) = if tm { (i % nrc, i / nrc) } else { (i / nt, i % nt) };
         let (r0, r1) = (ci * chunk, ((ci + 1) * chunk).min(rows));
         let (j0, j1) = (tj * TB, ((tj + 1) * TB).min(n));
         #[cfg(target_arch = "aarch64")]
@@ -510,6 +599,27 @@ fn q_mm_on(
                 ),
             }
         }
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+        if let Some(xw) = &xw {
+            // SAFETY: AVX2 and FMA are compiled in; item i owns rows r0..r1 of vectors j0..j1's outputs
+            unsafe {
+                kernels::mix::x86::rows(
+                    ty,
+                    data,
+                    rb,
+                    r0,
+                    r1,
+                    &x[j0 * nb..j1 * nb],
+                    &xw[j0 * nb * kernels::mix::x86::WIDE..j1 * nb * kernels::mix::x86::WIDE],
+                    nb,
+                    j1 - j0,
+                    yp.at(j0 * rows),
+                    rows,
+                    if j1 - j0 > 1 { *KB } else { 0 },
+                )
+            };
+            return;
+        }
         #[cfg(not(target_arch = "aarch64"))]
         for r in r0..r1 {
             for j in j0..j1 {
@@ -520,7 +630,7 @@ fn q_mm_on(
             }
         }
     };
-    let ni = rows.div_ceil(chunk) * nt;
+    let ni = nrc * nt;
     if ni < 2 {
         (0..ni).for_each(one);
     } else {
@@ -531,6 +641,14 @@ fn q_mm_on(
 /// y[j][r] = dot_bf16_dbl(row r, x[j]) for n vectors x (n x cols) into y (n x rows), with the rows claimed in chunks
 /// over the pool; each value is the same call on any thread.
 pub fn bf16_mm(m: &[u16], rows: usize, cols: usize, x: &[f32], y: &mut [f32], n: usize) {
+    // x86-64 with AVX2: the same in-order sums, one dot product to a lane (TORC_HC_X86=0 keeps the portable loop)
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+    {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_HC_X86", "0"));
+        if *ON {
+            return x86::bf16_mm(m, rows, cols, x, y, n);
+        }
+    }
     // a block of tokens (a prompt) is tiled so each item's rows and tokens stay in cache (TORC_HC_TILE=0 turns it off)
     #[cfg(target_arch = "aarch64")]
     {
@@ -591,9 +709,46 @@ fn bf16_mm_rows_f64(m: &[u16], rows: usize, cols: usize, x: &[f32], y: &mut [f32
     let xd = &xd[..];
     let yp = SyncPtr::new(y);
     const CH: usize = 64;
+    let t23 = tile23();
     crate::pool::par_for(rows.div_ceil(CH), &|ci| {
+        let rend = ((ci + 1) * CH).min(rows);
+        let mut r = ci * CH;
+        // two rows at a time by three tokens (dot_bf16_dbl_tile23), the last tokens one by one
+        if t23 {
+            let mut w2 = vec![0.0f64; 2 * kmain];
+            while r + 2 <= rend {
+                let wr: [&[u16]; 2] = std::array::from_fn(|k| &m[(r + k) * cols..(r + k + 1) * cols]);
+                for k in 0..2 {
+                    for (d, &h) in w2[k * kmain..(k + 1) * kmain].iter_mut().zip(wr[k]) {
+                        *d = bf(h) as f64;
+                    }
+                }
+                let wds = [&w2[..kmain], &w2[kmain..]];
+                let mut j = 0;
+                while j + 3 <= n {
+                    let mut acc = [[[0.0f64; 8]; 3]; 2];
+                    let xs: [&[f64]; 3] = std::array::from_fn(|t| &xd[(j + t) * cols..(j + t) * cols + kmain]);
+                    dot_bf16_dbl_tile23(wds, xs, &mut acc);
+                    for k in 0..2 {
+                        for t in 0..3 {
+                            let v = dot_bf16_dbl_fin(&acc[k][t], wr[k], &x[(j + t) * cols..(j + t + 1) * cols], kmain);
+                            // SAFETY: chunk ci owns these rows of every token's output
+                            unsafe { *yp.at((j + t) * rows + r + k) = v };
+                        }
+                    }
+                    j += 3;
+                }
+                for j in j..n {
+                    for k in 0..2 {
+                        // SAFETY: as above
+                        unsafe { *yp.at(j * rows + r + k) = dot_bf16_dbl(wr[k], &x[j * cols..(j + 1) * cols]) };
+                    }
+                }
+                r += 2;
+            }
+        }
         let mut wd = vec![0.0f64; kmain];
-        for r in ci * CH..((ci + 1) * CH).min(rows) {
+        for r in r..rend {
             let wr = &m[r * cols..(r + 1) * cols];
             for (d, &h) in wd.iter_mut().zip(wr) {
                 *d = bf(h) as f64;
@@ -629,7 +784,6 @@ fn bf16_mm_tiled(m: &[u16], rows: usize, cols: usize, x: &[f32], y: &mut [f32], 
     const KB: usize = 1024;
     let kmain = cols / 8 * 8;
     let (nr, nt) = (rows.div_ceil(RC), n.div_ceil(TB));
-    let yp = SyncPtr::new(y);
     // the inputs are widened to f64 once (every caller's inputs are bf16 values: see dot_bf16_dbl_seg4_f64)
     let mut xd = crate::scratch::buf::<f64>("hc.xd", n * cols);
     {
@@ -643,8 +797,13 @@ fn bf16_mm_tiled(m: &[u16], rows: usize, cols: usize, x: &[f32], y: &mut [f32], 
         });
     }
     let xd = &xd[..];
+    let tm = token_major();
+    if tile23() {
+        return bf16_mm_tiled23(m, rows, cols, x, xd, y, n, tm);
+    }
+    let yp = SyncPtr::new(y);
     crate::pool::par_for(nr * nt, &|it| {
-        let (r0, j0) = (it / nt * RC, it % nt * TB);
+        let (r0, j0) = if tm { (it % nr * RC, it / nr * TB) } else { (it / nt * RC, it % nt * TB) };
         let (r1, j1) = ((r0 + RC).min(rows), (j0 + TB).min(n));
         let ng = (j1 - j0) / 4;
         let mut acc = vec![[[0.0f64; 8]; 4]; (r1 - r0) * ng];
@@ -676,6 +835,70 @@ fn bf16_mm_tiled(m: &[u16], rows: usize, cols: usize, x: &[f32], y: &mut [f32], 
                 }
             }
             for j in j0 + 4 * ng..j1 {
+                // SAFETY: as above
+                unsafe { *yp.at(j * rows + r) = dot_bf16_dbl(wr, &x[j * cols..(j + 1) * cols]) };
+            }
+        }
+    });
+}
+
+/// bf16_mm_tiled's items with dot_bf16_dbl_tile23: (8 rows, 48 tokens) an item, columns in blocks of 1024, the six
+/// accumulators of each (row pair, token triple) carried between blocks; tokens past the last triple, and a row
+/// without a partner, go through dot_bf16_dbl. The same sums as bf16_mm_tiled, so the same bits.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+fn bf16_mm_tiled23(m: &[u16], rows: usize, cols: usize, x: &[f32], xd: &[f64], y: &mut [f32], n: usize, tm: bool) {
+    const RC: usize = 8;
+    const TB: usize = 48;
+    const KB: usize = 1024;
+    let kmain = cols / 8 * 8;
+    let (nr, nt) = (rows.div_ceil(RC), n.div_ceil(TB));
+    let yp = SyncPtr::new(y);
+    crate::pool::par_for(nr * nt, &|it| {
+        let (r0, j0) = if tm { (it % nr * RC, it / nr * TB) } else { (it / nt * RC, it % nt * TB) };
+        let (r1, j1) = ((r0 + RC).min(rows), (j0 + TB).min(n));
+        let (np, ng) = ((r1 - r0) / 2, (j1 - j0) / 3);
+        let mut acc = vec![[[[0.0f64; 8]; 3]; 2]; np * ng];
+        let mut wd = vec![0.0f64; RC * KB];
+        for kb in (0..kmain).step_by(KB) {
+            let ke = (kb + KB).min(kmain);
+            let kl = ke - kb;
+            for r in r0..r0 + 2 * np {
+                for (d, &h) in wd[(r - r0) * KB..(r - r0) * KB + kl].iter_mut().zip(&m[r * cols + kb..r * cols + ke]) {
+                    *d = bf(h) as f64;
+                }
+            }
+            for g in 0..ng {
+                let jg = j0 + 3 * g;
+                let xs: [&[f64]; 3] = std::array::from_fn(|t| &xd[(jg + t) * cols + kb..(jg + t) * cols + ke]);
+                for p in 0..np {
+                    let ws = [&wd[2 * p * KB..2 * p * KB + kl], &wd[(2 * p + 1) * KB..(2 * p + 1) * KB + kl]];
+                    dot_bf16_dbl_tile23(ws, xs, &mut acc[p * ng + g]);
+                }
+            }
+        }
+        for p in 0..np {
+            for k in 0..2 {
+                let r = r0 + 2 * p + k;
+                let wr = &m[r * cols..(r + 1) * cols];
+                for g in 0..ng {
+                    for t in 0..3 {
+                        let j = j0 + 3 * g + t;
+                        let v = dot_bf16_dbl_fin(&acc[p * ng + g][k][t], wr, &x[j * cols..(j + 1) * cols], kmain);
+                        // SAFETY: item it owns rows r0..r1 of tokens j0..j1's outputs
+                        unsafe { *yp.at(j * rows + r) = v };
+                    }
+                }
+                for j in j0 + 3 * ng..j1 {
+                    // SAFETY: as above
+                    unsafe { *yp.at(j * rows + r) = dot_bf16_dbl(wr, &x[j * cols..(j + 1) * cols]) };
+                }
+            }
+        }
+        // a row without a partner: every token on its own
+        for r in r0 + 2 * np..r1 {
+            let wr = &m[r * cols..(r + 1) * cols];
+            for j in j0..j1 {
                 // SAFETY: as above
                 unsafe { *yp.at(j * rows + r) = dot_bf16_dbl(wr, &x[j * cols..(j + 1) * cols]) };
             }
@@ -758,7 +981,6 @@ pub struct Ngram {
     per: usize,
     kern: usize,
     eos: u32,
-    /// the id an image's rows are hashed as (ple.image_token_id; the end-of-sequence id in a file without it)
     img: u32,
     dim: usize,
     mult: Vec<u64>,
@@ -851,8 +1073,11 @@ impl Ngram {
         let t = w
             .entry("per_layer_token_embd.weight")
             .ok_or_else(|| format::Error("missing per_layer_token_embd".into()))?;
-        if t.n_dims != 2 || t.dims[0] as usize != dim || t.dims[1] < rows || ![20, 8, 2].contains(&t.ty) {
-            return err("per_layer_token_embd.weight missing or unexpected");
+        if t.n_dims != 2 || t.dims[0] as usize != dim || t.dims[1] < rows || ![20, 8, 2, 6].contains(&t.ty) {
+            return err(format!(
+                "per_layer_token_embd.weight missing or unexpected: dims {}x{} ty {2} want dim {dim} rows {rows}",
+                t.dims[0], t.dims[1], t.ty
+            ));
         }
         let l = ngl as u32;
         let f = |s: &str| -> Result<Vec<f32>> {
@@ -863,7 +1088,8 @@ impl Ngram {
             Ok(v)
         };
         let cw = w.layer(l, "ple_conv1d.weight")?;
-        if !matches!(cw.t.ty, 0 | 1) || cw.t.dims[0] as usize != kern || cw.t.dims[1] as usize != d {
+        // F32 as in the earlier checkpoints, BF16 as the release's quantized files keep it
+        if !matches!(cw.t.ty, 0 | 1 | 30) || cw.t.dims[0] as usize != kern || cw.t.dims[1] as usize != d {
             return err("ple_conv1d.weight unexpected");
         }
         let cwv = cw.f32s()?;
@@ -884,8 +1110,10 @@ impl Ngram {
         };
         // the end-of-sequence id the windows cut at is in the file's (sliced) numbering too
         let eos = if (eos as usize) < idmap.len() { idmap[eos as usize] } else { eos };
-        let img = m.arch_u32("ple.image_token_id").filter(|&t| t != 0);
-        let img = img.map_or(eos, |t| idmap.get(t as usize).copied().unwrap_or(t));
+        let img = m
+            .arch_u32("ple.image_token_id")
+            .filter(|&t| t != 0)
+            .map_or(eos, |t| idmap.get(t as usize).copied().unwrap_or(t));
         Ok(Some(Ngram {
             layer: l,
             n,
@@ -935,7 +1163,15 @@ impl Ngram {
 
     /// Runs the layer over the residual streams of n consecutive tokens starting at position pos0 (res is n x hc
     /// d_model), a chunk of NG_CHUNK at a time, so the rings never lose a position a later token of the call reads.
-    pub fn apply(&mut self, w: &Weights, h: &Hparams, tokens: &[u32], pos0: usize, res: &mut [f32]) -> Result<()> {
+    pub fn apply(
+        &mut self,
+        w: &Weights,
+        h: &Hparams,
+        tokens: &[u32],
+        pos0: usize,
+        res: &mut [f32],
+        image_rows: &[bool],
+    ) -> Result<()> {
         let mut prof = crate::Laps::start(&HC_NS);
         let (dm, hc) = (h.d_model as usize, h.hc as usize);
         let d = hc * dm;
@@ -955,9 +1191,8 @@ impl Ngram {
             let cn = c1 - c0;
             for j in c0..c1 {
                 let t = tokens[j];
-                let id =
-                    if crate::vision::is_row(t) { self.img } else { self.idmap.get(t as usize).copied().unwrap_or(t) };
-                self.tok[(pos0 + j) % NG_RING] = id as i32;
+                self.tok[(pos0 + j) % NG_RING] =
+                    if image_rows[j] { self.img } else { self.idmap.get(t as usize).copied().unwrap_or(t) } as i32;
             }
             {
                 // each token's rows of the table (they page-fault on the mapping, so they are spread over the pool, one
@@ -1251,8 +1486,8 @@ pub fn combine(h: &Hparams, res: &mut [f32], out: &[f32], inj: &[f32], n: usize)
     prof.lap(6);
 }
 
-/// A block's input from the mix: xq = Q8 as ggml quantises it, then, with `bf16`, xn rounded to bf16.
-pub fn prep(dm: usize, xn: &mut [f32], xq: Q8m, n: usize, bf16: bool) {
+/// A block's input from the mix: xq = Q8 as ggml quantises it, then xn rounded to bf16.
+pub fn prep(dm: usize, xn: &mut [f32], xq: Q8m, n: usize) {
     let mut prof = crate::Laps::start(&HC_NS);
     let nb = dm / QK;
     let (xp, qp) = (SyncPtr::new(xn), crate::pool::Q8Ptr::new(xq));
@@ -1260,9 +1495,6 @@ pub fn prep(dm: usize, xn: &mut [f32], xq: Q8m, n: usize, bf16: bool) {
         // SAFETY: item j owns row j of xn and of xq
         let (x, q) = unsafe { (xp.slice(j * dm, dm), qp.slice(j * nb, nb)) };
         kops::q8k_quantize_gg(x, q);
-        if !bf16 {
-            return;
-        }
         for v in x.iter_mut() {
             *v = to_bf16(*v);
         }
@@ -1294,9 +1526,392 @@ impl HcModel {
     }
 }
 
+/// x86-64 with AVX2: bf16_mm with one dot product to a lane. Each lane adds its own products, (bf16 weight x input in
+/// f32) widened to f64, column after column from the first: dot_bf16_dbl_scalar's order, so the bits are x86's as
+/// before. A block of tokens goes eight tokens to a register (the inputs interleaved once), four rows at a time; a lone
+/// token goes eight rows to a register.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+pub(crate) mod x86 {
+    use super::{SyncPtr, bf, dot_bf16_dbl};
+    use core::arch::x86_64::*;
+
+    /// dot_dbl_f16 of eight rows (rows r0..r0 + 8 of w, dm wide) against one token, a row to a lane: each lane's sum
+    /// is dot_dbl_f16_scalar's (the one-token router).
+    pub fn dot_dbl_f16_rows8(w: &[u16], dm: usize, r0: usize, x: &[f32]) -> [f32; 8] {
+        assert!(w.len() >= (r0 + 8) * dm && x.len() >= dm);
+        // SAFETY: AVX2 and FMA are compiled in; the assert bounds every load
+        unsafe {
+            let wp = w.as_ptr().add(r0 * dm);
+            let h = |r: usize, i: usize| kernels::f16_to_f32(*wp.add(r * dm + i));
+            let (mut lo, mut hi) = (_mm256_setzero_pd(), _mm256_setzero_pd());
+            for i in 0..dm {
+                let wv = _mm256_setr_ps(h(0, i), h(1, i), h(2, i), h(3, i), h(4, i), h(5, i), h(6, i), h(7, i));
+                let p = _mm256_mul_ps(wv, _mm256_set1_ps(*x.get_unchecked(i)));
+                lo = _mm256_add_pd(lo, _mm256_cvtps_pd(_mm256_castps256_ps128(p)));
+                hi = _mm256_add_pd(hi, _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(p)));
+            }
+            let mut out = [0.0f32; 8];
+            _mm_storeu_ps(out.as_mut_ptr(), _mm256_cvtpd_ps(lo));
+            _mm_storeu_ps(out.as_mut_ptr().add(4), _mm256_cvtpd_ps(hi));
+            out
+        }
+    }
+
+    /// dot_dbl_f16 of one row against eight tokens, a token to a lane: each lane's sum is dot_dbl_f16_scalar's.
+    pub fn dot_dbl_f16_x8(w: &[u16], xs: [&[f32]; 8]) -> [f32; 8] {
+        let n = w.len();
+        assert!(xs.iter().all(|x| x.len() >= n));
+        // SAFETY: AVX2 and FMA are compiled in; i < n bounds every load
+        unsafe {
+            let (mut lo, mut hi) = (_mm256_setzero_pd(), _mm256_setzero_pd());
+            for i in 0..n {
+                let wv = _mm256_set1_ps(kernels::f16_to_f32(*w.get_unchecked(i)));
+                let xv = _mm256_setr_ps(
+                    *xs[0].get_unchecked(i),
+                    *xs[1].get_unchecked(i),
+                    *xs[2].get_unchecked(i),
+                    *xs[3].get_unchecked(i),
+                    *xs[4].get_unchecked(i),
+                    *xs[5].get_unchecked(i),
+                    *xs[6].get_unchecked(i),
+                    *xs[7].get_unchecked(i),
+                );
+                let p = _mm256_mul_ps(wv, xv);
+                lo = _mm256_add_pd(lo, _mm256_cvtps_pd(_mm256_castps256_ps128(p)));
+                hi = _mm256_add_pd(hi, _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(p)));
+            }
+            let mut out = [0.0f32; 8];
+            _mm_storeu_ps(out.as_mut_ptr(), _mm256_cvtpd_ps(lo));
+            _mm_storeu_ps(out.as_mut_ptr().add(4), _mm256_cvtpd_ps(hi));
+            out
+        }
+    }
+
+    /// Rows r0..r0 + R of m against the eight tokens interleaved in xp (xp[i 8 + t] = token t's column i).
+    #[inline(always)]
+    unsafe fn rows_x8<const R: usize>(m: &[u16], r0: usize, cols: usize, xp: &[f32]) -> [[f32; 8]; R] {
+        unsafe {
+            let mut lo = [_mm256_setzero_pd(); R];
+            let mut hi = [_mm256_setzero_pd(); R];
+            let mp = m.as_ptr().add(r0 * cols);
+            let xpp = xp.as_ptr();
+            for i in 0..cols {
+                let xv = _mm256_loadu_ps(xpp.add(i * 8));
+                for r in 0..R {
+                    let w = _mm256_set1_ps(bf(*mp.add(r * cols + i)));
+                    let p = _mm256_mul_ps(w, xv);
+                    lo[r] = _mm256_add_pd(lo[r], _mm256_cvtps_pd(_mm256_castps256_ps128(p)));
+                    hi[r] = _mm256_add_pd(hi[r], _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(p)));
+                }
+            }
+            let mut out = [[0.0f32; 8]; R];
+            for r in 0..R {
+                _mm_storeu_ps(out[r].as_mut_ptr(), _mm256_cvtpd_ps(lo[r]));
+                _mm_storeu_ps(out[r].as_mut_ptr().add(4), _mm256_cvtpd_ps(hi[r]));
+            }
+            out
+        }
+    }
+
+    /// rows_x8 with the eight tokens already widened to f64 (xd[i 8 + t]), each weight widened once and multiplied in
+    /// f64 with one fused multiply-add per four tokens. Every input is a bf16 value (as for the ARM tiles), so the
+    /// product of a weight and an input is exact in f32 and in f64, and the fused f64 multiply-add rounds once, as
+    /// rows_x8's f32 product widened and added does: the same bits, without the two conversions per product.
+    #[inline(always)]
+    unsafe fn rows_x8_f64<const R: usize>(m: &[u16], r0: usize, cols: usize, xd: &[f64]) -> [[f32; 8]; R] {
+        unsafe {
+            let mut lo = [_mm256_setzero_pd(); R];
+            let mut hi = [_mm256_setzero_pd(); R];
+            let mp = m.as_ptr().add(r0 * cols);
+            let xp = xd.as_ptr();
+            for i in 0..cols {
+                let (xl, xh) = (_mm256_loadu_pd(xp.add(i * 8)), _mm256_loadu_pd(xp.add(i * 8 + 4)));
+                for r in 0..R {
+                    let w = _mm256_set1_pd(bf(*mp.add(r * cols + i)) as f64);
+                    lo[r] = _mm256_fmadd_pd(w, xl, lo[r]);
+                    hi[r] = _mm256_fmadd_pd(w, xh, hi[r]);
+                }
+            }
+            let mut out = [[0.0f32; 8]; R];
+            for r in 0..R {
+                _mm_storeu_ps(out[r].as_mut_ptr(), _mm256_cvtpd_ps(lo[r]));
+                _mm_storeu_ps(out[r].as_mut_ptr().add(4), _mm256_cvtpd_ps(hi[r]));
+            }
+            out
+        }
+    }
+
+    /// Rows r0..r0 + 8 of m against one token x.
+    #[inline(always)]
+    unsafe fn rows8_one(m: &[u16], r0: usize, cols: usize, x: &[f32]) -> [f32; 8] {
+        unsafe {
+            let (mut lo, mut hi) = (_mm256_setzero_pd(), _mm256_setzero_pd());
+            let mp = m.as_ptr().add(r0 * cols);
+            for i in 0..cols {
+                let w = _mm256_setr_ps(
+                    bf(*mp.add(i)),
+                    bf(*mp.add(cols + i)),
+                    bf(*mp.add(2 * cols + i)),
+                    bf(*mp.add(3 * cols + i)),
+                    bf(*mp.add(4 * cols + i)),
+                    bf(*mp.add(5 * cols + i)),
+                    bf(*mp.add(6 * cols + i)),
+                    bf(*mp.add(7 * cols + i)),
+                );
+                let p = _mm256_mul_ps(w, _mm256_set1_ps(*x.get_unchecked(i)));
+                lo = _mm256_add_pd(lo, _mm256_cvtps_pd(_mm256_castps256_ps128(p)));
+                hi = _mm256_add_pd(hi, _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(p)));
+            }
+            let mut out = [0.0f32; 8];
+            _mm_storeu_ps(out.as_mut_ptr(), _mm256_cvtpd_ps(lo));
+            _mm_storeu_ps(out.as_mut_ptr().add(4), _mm256_cvtpd_ps(hi));
+            out
+        }
+    }
+
+    pub fn bf16_mm(m: &[u16], rows: usize, cols: usize, x: &[f32], y: &mut [f32], n: usize) {
+        assert!(m.len() >= rows * cols && x.len() >= n * cols && y.len() >= n * rows);
+        let yp = SyncPtr::new(y);
+        let ng = n / 8;
+        // TORC_HC_X86_F64=0: the f32 products widened (rows_x8) instead of f64 multiply-adds (rows_x8_f64)
+        static F64: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| !crate::switches::is("TORC_HC_X86_F64", "0"));
+        if ng > 0 && *F64 {
+            // the full groups of eight tokens, interleaved and widened: group g's column i is xd[g][i 8..i 8 + 8]
+            let mut xd = crate::scratch::buf::<f64>("hc.x86xd", ng * cols * 8);
+            {
+                let pp = SyncPtr::new(&mut xd[..]);
+                crate::pool::par_for(ng, &|g| {
+                    // SAFETY: item g owns group g's slice
+                    let o = unsafe { pp.slice(g * cols * 8, cols * 8) };
+                    for t in 0..8 {
+                        let xr = &x[(g * 8 + t) * cols..(g * 8 + t + 1) * cols];
+                        for i in 0..cols {
+                            o[i * 8 + t] = xr[i] as f64;
+                        }
+                    }
+                });
+            }
+            let xd = &xd[..];
+            // items: six rows x one group; consecutive items share a group
+            let nq = rows.div_ceil(6);
+            crate::pool::par_for(ng * nq, &|it| {
+                let (g, q) = (it / nq, it % nq);
+                let (r0, nr) = (q * 6, (rows - q * 6).min(6));
+                let xg = &xd[g * cols * 8..(g + 1) * cols * 8];
+                macro_rules! put {
+                    ($R:literal) => {{
+                        // SAFETY: AVX2 and FMA are compiled in; rows r0..r0 + R exist
+                        let v = unsafe { rows_x8_f64::<$R>(m, r0, cols, xg) };
+                        for r in 0..$R {
+                            for t in 0..8 {
+                                // SAFETY: item it owns rows r0..r0 + nr of group g's tokens
+                                unsafe { *yp.at((g * 8 + t) * rows + r0 + r) = v[r][t] };
+                            }
+                        }
+                    }};
+                }
+                match nr {
+                    6 => put!(6),
+                    5 => put!(5),
+                    4 => put!(4),
+                    3 => put!(3),
+                    2 => put!(2),
+                    _ => put!(1),
+                }
+            });
+        } else if ng > 0 {
+            // the full groups of eight tokens, interleaved: group g's column i is xp[g][i 8..i 8 + 8]
+            let mut xp = crate::scratch::buf::<f32>("hc.x86xp", ng * cols * 8);
+            {
+                let pp = SyncPtr::new(&mut xp[..]);
+                crate::pool::par_for(ng, &|g| {
+                    // SAFETY: item g owns group g's slice
+                    let o = unsafe { pp.slice(g * cols * 8, cols * 8) };
+                    for t in 0..8 {
+                        let xr = &x[(g * 8 + t) * cols..(g * 8 + t + 1) * cols];
+                        for i in 0..cols {
+                            o[i * 8 + t] = xr[i];
+                        }
+                    }
+                });
+            }
+            let xp = &xp[..];
+            // items: four rows x one group; consecutive items share a group
+            let nq = rows.div_ceil(4);
+            crate::pool::par_for(ng * nq, &|it| {
+                let (g, q) = (it / nq, it % nq);
+                let (r0, nr) = (q * 4, (rows - q * 4).min(4));
+                let xg = &xp[g * cols * 8..(g + 1) * cols * 8];
+                macro_rules! put {
+                    ($R:literal) => {{
+                        // SAFETY: AVX2 and FMA are compiled in; rows r0..r0 + R exist
+                        let v = unsafe { rows_x8::<$R>(m, r0, cols, xg) };
+                        for r in 0..$R {
+                            for t in 0..8 {
+                                // SAFETY: item it owns rows r0..r0 + nr of group g's tokens
+                                unsafe { *yp.at((g * 8 + t) * rows + r0 + r) = v[r][t] };
+                            }
+                        }
+                    }};
+                }
+                match nr {
+                    4 => put!(4),
+                    3 => put!(3),
+                    2 => put!(2),
+                    _ => put!(1),
+                }
+            });
+        }
+        // the tokens left over (and a lone decode token): eight rows to a register, the last rows one by one
+        let j0 = ng * 8;
+        if j0 < n {
+            let n8 = rows / 8;
+            let items = n8 + !rows.is_multiple_of(8) as usize;
+            crate::pool::par_for(items * (n - j0), &|it| {
+                let (j, c) = (j0 + it / items, it % items);
+                let xj = &x[j * cols..(j + 1) * cols];
+                if c < n8 {
+                    // SAFETY: AVX2 and FMA are compiled in; rows c 8..c 8 + 8 exist
+                    let v = unsafe { rows8_one(m, c * 8, cols, xj) };
+                    for (k, &v) in v.iter().enumerate() {
+                        // SAFETY: item it owns these rows of token j
+                        unsafe { *yp.at(j * rows + c * 8 + k) = v };
+                    }
+                } else {
+                    for r in n8 * 8..rows {
+                        // SAFETY: as above
+                        unsafe { *yp.at(j * rows + r) = dot_bf16_dbl(&m[r * cols..(r + 1) * cols], xj) };
+                    }
+                }
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ARM: a block through bf16_mm (tiled long rows, two-by-three tiles, short rows by pairs) gives every (row, token)
+    /// dot_bf16_dbl's bits: leftover tokens, a row without a partner, columns past the last 8, the mixer shapes.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn bf16_mm_same_bits() {
+        let mut s = 0x2323_2026_1205u64;
+        let mut rnd = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        };
+        for &(rows, cols, n) in &[
+            (260, 8192, 50),
+            (8192, 256, 17),
+            (7, 2048, 11),
+            (9, 256, 10),
+            (6, 1030, 9),
+            (5, 100, 9),
+            (260, 8192, 8),
+            (64, 256, 3),
+        ] {
+            let m: Vec<u16> = (0..rows * cols).map(|_| (to_bf16(rnd() * 0.05).to_bits() >> 16) as u16).collect();
+            let x: Vec<f32> = (0..n * cols).map(|_| to_bf16(rnd() * 3.0)).collect();
+            let mut y = vec![0.0f32; n * rows];
+            bf16_mm(&m, rows, cols, &x, &mut y, n);
+            for j in 0..n {
+                for r in 0..rows {
+                    let want = dot_bf16_dbl(&m[r * cols..(r + 1) * cols], &x[j * cols..(j + 1) * cols]);
+                    assert_eq!(
+                        y[j * rows + r].to_bits(),
+                        want.to_bits(),
+                        "rows {rows} cols {cols} n {n}: row {r} token {j}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The x86 bf16_mm gives every (row, token) the bits of dot_bf16_dbl, for blocks with and without leftover tokens,
+    /// lone tokens, row counts that are not multiples of 4 or 8, and the mixer shapes.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+    #[test]
+    fn x86_bf16_mm_same_bits() {
+        let _one = crate::pool::one_caller();
+        let mut s = 0x77aa_2026_1205u64;
+        let mut rnd = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        };
+        for &(rows, cols, n) in
+            &[(260, 8192, 19), (8192, 256, 16), (13, 100, 1), (7, 33, 9), (260, 8192, 1), (128, 2048, 8)]
+        {
+            let m: Vec<u16> = (0..rows * cols).map(|_| (to_bf16(rnd() * 0.05).to_bits() >> 16) as u16).collect();
+            let x: Vec<f32> = (0..n * cols).map(|_| to_bf16(rnd() * 3.0)).collect();
+            let mut y = vec![0.0f32; n * rows];
+            x86::bf16_mm(&m, rows, cols, &x, &mut y, n);
+            for j in 0..n {
+                for r in 0..rows {
+                    let want = dot_bf16_dbl(&m[r * cols..(r + 1) * cols], &x[j * cols..(j + 1) * cols]);
+                    assert_eq!(
+                        y[j * rows + r].to_bits(),
+                        want.to_bits(),
+                        "rows {rows} cols {cols} n {n}: row {r} token {j}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The x86 router dot (eight tokens to a register) gives each token dot_dbl_f16's bits.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+    #[test]
+    fn x86_router_same_bits() {
+        let mut s = 0x5eed_2026_1205u64;
+        let mut rnd = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        };
+        for n in [2048usize, 7, 1] {
+            for _ in 0..20 {
+                let w: Vec<u16> = (0..n).map(|_| kernels::ops::fp32_to_fp16(to_bf16(rnd() * 0.1))).collect();
+                let xs: Vec<Vec<f32>> = (0..8).map(|_| (0..n).map(|_| rnd() * 2.0).collect()).collect();
+                let got = x86::dot_dbl_f16_x8(&w, std::array::from_fn(|t| &xs[t][..]));
+                for t in 0..8 {
+                    assert_eq!(got[t].to_bits(), dot_dbl_f16(&w, &xs[t]).to_bits(), "n {n} token {t}");
+                }
+            }
+        }
+    }
+
+    /// The one-token x86 router (eight rows to a register) gives each row dot_dbl_f16's bits.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+    #[test]
+    fn x86_router_rows_same_bits() {
+        let mut s = 0x0a0b_2026_1205u64;
+        let mut rnd = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        };
+        for dm in [2048usize, 5, 1] {
+            let rows = 24;
+            let w: Vec<u16> = (0..rows * dm).map(|_| kernels::ops::fp32_to_fp16(to_bf16(rnd() * 0.1))).collect();
+            let x: Vec<f32> = (0..dm).map(|_| rnd() * 2.0).collect();
+            for r0 in [0usize, 8, 16] {
+                let got = x86::dot_dbl_f16_rows8(&w, dm, r0, &x);
+                for k in 0..8 {
+                    let want = dot_dbl_f16(&w[(r0 + k) * dm..(r0 + k + 1) * dm], &x);
+                    assert_eq!(got[k].to_bits(), want.to_bits(), "dm {dm} row {}", r0 + k);
+                }
+            }
+        }
+    }
 
     #[test]
     fn bf16_rounding() {

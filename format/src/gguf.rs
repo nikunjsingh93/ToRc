@@ -192,6 +192,80 @@ fn parts_of(path: &str) -> Vec<String> {
     }
 }
 
+/// The Qwen4-35B-A3B release files fuse some matrices together under new names. Everything in ToRc past this
+/// reader (the converter's plan, the check against the source, the block listing, the loaders) reads them split
+/// the way the architecture's earlier files wrote them, so split them here: a fused matrix becomes its two
+/// pieces, each with its own byte range. Rows are contiguous and every cut lands on whole quantization blocks.
+/// The fused name gives the order: qkv then gate, beta then alpha, down then inject.
+fn split_fused(tensors: Vec<GgufTensor>, meta: &Meta) -> Result<Vec<GgufTensor>> {
+    if meta.str("general.architecture") != Some("qwen4exp") {
+        return Ok(tensors);
+    }
+    // the metadata is only needed for a file that actually writes the fused names
+    if !tensors.iter().any(|t| {
+        t.name.ends_with("attn_qkv_gate.weight")
+            || t.name.ends_with("ssm_beta_alpha.weight")
+            || t.name.ends_with("down_inject.weight")
+    }) {
+        return Ok(tensors);
+    }
+    let inner =
+        meta.arch_u32("ssm.inner_size").ok_or_else(|| crate::Error("qwen4exp: ssm.inner_size missing".into()))? as u64;
+    let (rank, count) = (
+        meta.arch_u32("hyper_connection.low_rank")
+            .ok_or_else(|| crate::Error("qwen4exp: hyper_connection.low_rank missing".into()))? as u64,
+        meta.arch_u32("hyper_connection.count")
+            .ok_or_else(|| crate::Error("qwen4exp: hyper_connection.count missing".into()))? as u64,
+    );
+    let cut = |t: &GgufTensor| -> Option<(&'static str, &'static str, u64)> {
+        let stem = t.name.strip_prefix("blk.").and_then(|s| s.split_once('.')).map(|(_, r)| r)?;
+        match stem {
+            "attn_qkv_gate.weight" if t.dims[1] > inner => {
+                Some(("attn_qkv.weight", "attn_gate.weight", t.dims[1] - inner))
+            }
+            "ssm_beta_alpha.weight" if t.dims[1].is_multiple_of(2) => {
+                Some(("ssm_beta.weight", "ssm_alpha.weight", t.dims[1] / 2))
+            }
+            "hc_attn_down_inject.weight" if rank + count == t.dims[1] => {
+                Some(("hc_attn_down.weight", "hc_attn_inject.weight", rank))
+            }
+            "hc_ffn_down_inject.weight" if rank + count == t.dims[1] => {
+                Some(("hc_ffn_down.weight", "hc_ffn_inject.weight", rank))
+            }
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(tensors.len() + 32);
+    for t in tensors {
+        let Some((a, b, rows_a)) = cut(&t) else {
+            out.push(t);
+            continue;
+        };
+        if t.n_dims != 2 {
+            return err(format!("tensor {}: a fused matrix should have two dimensions", t.name));
+        }
+        let (blk, size) =
+            block_size_of(t.ty).ok_or_else(|| crate::Error(format!("tensor {}: unknown type", t.name)))?;
+        let rb = (t.dims[0] / blk) * size;
+        if rows_a * rb + (t.dims[1] - rows_a) * rb != t.bytes {
+            return err(format!("tensor {}: the fused split does not cover its bytes", t.name));
+        }
+        let head = t.name.rsplit_once('.').and_then(|(pre, _)| pre.rsplit_once('.')).map(|(h, _)| h).unwrap_or("");
+        let piece = |role: &str, rows: u64, offset: u64| GgufTensor {
+            name: format!("{head}.{role}"),
+            ty: t.ty,
+            n_dims: 2,
+            dims: [t.dims[0], rows, 1, 1],
+            file: t.file,
+            offset,
+            bytes: rows * rb,
+        };
+        out.push(piece(a, rows_a, t.offset));
+        out.push(piece(b, t.dims[1] - rows_a, t.offset + rows_a * rb));
+    }
+    Ok(out)
+}
+
 impl Gguf {
     /// Opens a GGUF, or every part of a split one given its first part.
     pub fn open(path: &str) -> Result<Gguf> {
@@ -201,6 +275,8 @@ impl Gguf {
             let (_, _, t) = read_part(p, i as u16)?;
             tensors.extend(t);
         }
+        let meta = Meta::parse(&metadata)?;
+        tensors = split_fused(tensors, &meta)?;
         let mut seen = std::collections::HashSet::new();
         if let Some(t) = tensors.iter().find(|t| !seen.insert(t.name.clone())) {
             return err(format!("tensor {} appears twice", t.name));
@@ -216,6 +292,7 @@ impl Gguf {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::GgufTensor;
     /// A GGUF image: the given metadata entries (key, type, value bytes) and tensors (name, type, dims, bytes).
     pub fn image(kv: &[(&str, u32, Vec<u8>)], tensors: &[(&str, u32, Vec<u64>, Vec<u8>)]) -> Vec<u8> {
         let mut b = b"GGUF".to_vec();
@@ -275,5 +352,38 @@ pub(crate) mod tests {
             ["m/x-00001-of-00003.gguf", "m/x-00002-of-00003.gguf", "m/x-00003-of-00003.gguf"]
         );
         assert_eq!(super::parts_of("m/x.gguf"), ["m/x.gguf"]);
+    }
+
+    #[test]
+    fn splits_fused_qwen4exp_matrices() {
+        let u32v = |n: u32| n.to_le_bytes().to_vec();
+        let f: Vec<u8> = (0..192u32).flat_map(|i| (i as f32).to_le_bytes()).collect();
+        let img = image(
+            &[
+                ("general.architecture", 8, string("qwen4exp")),
+                ("qwen4exp.ssm.inner_size", 4, u32v(8)),
+                ("qwen4exp.hyper_connection.low_rank", 4, u32v(3)),
+                ("qwen4exp.hyper_connection.count", 4, u32v(1)),
+            ],
+            &[
+                ("blk.0.attn_qkv_gate.weight", 0, vec![8, 24], f.clone()),
+                ("blk.0.ssm_beta_alpha.weight", 0, vec![8, 4], f[..32 * 4].to_vec()),
+                ("blk.0.hc_attn_down_inject.weight", 0, vec![8, 4], f[..32 * 4].to_vec()),
+            ],
+        );
+        let (_, meta, t) = super::parse_part(&img, 0, img.len() as u64).unwrap();
+        let t = super::split_fused(t, &crate::meta::Meta::parse(&meta).unwrap()).unwrap();
+        let g = |n: &str| t.iter().find(|x| x.name == n).unwrap().clone();
+        let first = |e: &GgufTensor| f32::from_le_bytes(img[e.offset as usize..][..4].try_into().unwrap());
+        assert!(t.iter().all(|x| !x.name.contains("_gate.weight") || x.name == "blk.0.attn_gate.weight"));
+        assert_eq!((g("blk.0.attn_qkv.weight").dims[1], g("blk.0.attn_gate.weight").dims[1]), (16, 8));
+        assert_eq!((g("blk.0.ssm_beta.weight").dims[1], g("blk.0.ssm_alpha.weight").dims[1]), (2, 2));
+        assert_eq!((g("blk.0.hc_attn_down.weight").dims[1], g("blk.0.hc_attn_inject.weight").dims[1]), (3, 1));
+        // each second piece begins exactly where the first ends: at the row its name says
+        assert_eq!(g("blk.0.attn_gate.weight").offset, g("blk.0.attn_qkv.weight").offset + 16 * 32);
+        assert_eq!(first(&g("blk.0.attn_gate.weight")), 128.0);
+        assert_eq!(first(&g("blk.0.ssm_alpha.weight")), 16.0);
+        assert_eq!(first(&g("blk.0.hc_attn_inject.weight")), 24.0);
+        assert_eq!(g("blk.0.attn_qkv.weight").bytes + g("blk.0.attn_gate.weight").bytes, 24 * 32);
     }
 }

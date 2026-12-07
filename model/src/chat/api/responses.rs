@@ -23,8 +23,11 @@ pub fn from_responses(req: &Value) -> Chat {
                     // the system's words, wherever they appear, go first with the instructions
                     "system" | "developer" => system.push(text),
                     // a user turn with images keeps its parts, so the server can read the images (vision.rs)
-                    _ if crate::vision::enabled()
-                        && it["content"].as_array().is_some_and(|a| a.iter().any(crate::vision::is_image_part)) =>
+                    _ if it["content"].as_array().is_some_and(|a| {
+                        a.iter().any(|p| {
+                            p["image_url"].is_string() || p["image_url"]["url"].is_string() || p["image"].is_string()
+                        })
+                    }) =>
                     {
                         msgs.push(json!({"role": role, "content": it["content"]}))
                     }
@@ -85,6 +88,7 @@ pub fn from_responses(req: &Value) -> Chat {
         seed: None,
         presence_penalty: req["presence_penalty"].as_f64().unwrap_or(0.0) as f32,
         frequency_penalty: req["frequency_penalty"].as_f64().unwrap_or(0.0) as f32,
+        parallel: req["parallel_tool_calls"].as_bool().unwrap_or(true),
     }
 }
 

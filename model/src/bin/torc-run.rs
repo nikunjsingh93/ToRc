@@ -6,6 +6,21 @@ use model::plan::{Plans, conf};
 use std::io::Write;
 use std::time::Instant;
 
+/// u32 values to the dump file in native byte order
+fn put_u32s(d: &mut std::io::BufWriter<std::fs::File>, v: &[u32]) {
+    use std::io::Write;
+    for x in v {
+        d.write_all(&x.to_ne_bytes()).unwrap();
+    }
+}
+
+/// f32 slice as bytes for the dump file
+fn bytemuck_cast(v: &[f32]) -> &[u8] {
+    // SAFETY: f32 is 4 bytes, has no padding and is Copy; the slice's own length bounds the view, and it lives only as
+    // long as the caller's slice
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
+}
+
 fn main() {
     model::set_npu_env();
     model::pool::timer_1ms_if_asked();
@@ -15,11 +30,28 @@ fn main() {
         std::process::exit(2);
     }
     let dump = args.iter().find_map(|a| a.strip_prefix("dump="));
-    // block=N: read the tokens in blocks of N (Model::prefill, with every position's logits) rather than one by one
+    // block=N: read the tokens in blocks of N (Model::prefill, with every position's logits) rather than one by one.
+    // Unset, a run that only needs the last row's logits reads the way the server does, with its block (TORC_BLOCK,
+    // else the tuned value, else the rule: 512 on one machine's CPU); block=1 asks for the token-by-token read
     let block: usize = args.iter().find_map(|a| a.strip_prefix("block=")).and_then(|v| v.parse().ok()).unwrap_or(0);
     // the positional arguments are what is left once the name=value options and the flags are taken out
-    const OPTIONS: [&str; 10] =
-        ["dump=", "block=", "spec=", "gen=", "mtp=", "plan=", "ref=", "serve-ep=", "serve-pipe=", "ctx="];
+    const OPTIONS: [&str; 15] = [
+        "dump=",
+        "block=",
+        "spec=",
+        "gen=",
+        "mtp=",
+        "plan=",
+        "ref=",
+        "serve-ep=",
+        "serve-pipe=",
+        "ctx=",
+        "dflash=",
+        "dmax=",
+        "dwin=",
+        "dconf=",
+        "dflash-dump=",
+    ];
     const FLAGS: [&str; 5] = ["nologits", "warmup", "pipespec", "lastlogits", "klayall"];
     let pos: Vec<&String> =
         args.iter().filter(|a| !OPTIONS.iter().any(|o| a.starts_with(o)) && !FLAGS.contains(&a.as_str())).collect();
@@ -37,6 +69,8 @@ fn main() {
     // (its machines take TORC_CACHE_LAYERS when they need a share, as one machine does)
     if args.iter().any(|a| a.starts_with("serve-pipe=")) && !inkling {
         model::pipe::set_worker();
+        // its NPU's hot experts come from this machine's usage of its own layers, as torc-server's do
+        model::npu::own_usage(true);
     }
     let raw = match pos.get(1) {
         Some(p) => std::fs::read(p).unwrap_or_else(|e| {
@@ -151,18 +185,43 @@ fn main() {
             m.clear_states();
             eprintln!("warm-up generation: {:.2} s", tw.elapsed().as_secs_f64());
         }
+        // dflash=<draft.torc> [dmax=K] [dwin=W]: the DFlash drafter instead of the MTP block (dflash.rs). It reads
+        // the main model's layer inputs, so capture starts before the prompt is read; every prompt row is injected
+        // once, and each pass's kept rows after its verify. dwin caps the draft's KV cache to the W most recent
+        // rows (the whole context by default). dconf cuts a pass's proposal tail at the first draft the drafter
+        // itself scores under that softmax confidence (0 = off), so a doubtful pass verifies fewer wasted rows.
+        let dpath = args.iter().find_map(|a| a.strip_prefix("dflash="));
+        let dwin = args
+            .iter()
+            .find_map(|a| a.strip_prefix("dwin="))
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(n_ctx as usize);
+        let dconf: f32 = args.iter().find_map(|a| a.strip_prefix("dconf=")).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+        let mut df =
+            dpath.map(|p| model::models::qwen::dflash::Dflash::load(p, n_ctx as usize, dwin).expect("dflash draft"));
+        if let Some(df) = df.as_ref() {
+            m.dflash_capture(&df.target_layers, df.window_cap());
+        }
         // lastlogits: read the prompt as the server reads it, in blocks of block= with no logits, then the last token
         // alone for its row. Otherwise the whole prompt is one block with every row's logits, and an 8k prompt then
         // holds 8 GB of logits. The ids are the same either way on the CPU, since a token's bits do not depend on its
-        // block
-        let last = args.iter().any(|a| a == "lastlogits") && np > 1;
+        // block — with one exception: a KDA layer's chunked prefill (TORC_GDN_CHUNK) folds inside its chunk, so those
+        // layers' bits do move with the block. It is off by default, which is why these two reads match
+        // a gen run only needs the last row's logits: reading the prompt the way the server does (blocks with no
+        // logits, then the last token alone) keeps an 8k+ prompt from paying a full head GEMM per row. dflash
+        // capture fires per block, so the feature rows come out the same either way
+        let last = (args.iter().any(|a| a == "lastlogits") || ng > 0) && np > 1;
+        // unset, that read uses the server's block: an unset block here meant one token at a time, which costs an 8k
+        // prompt twice its time and keeps every chunked prefill kernel out of the run
+        let blk = if block > 0 { block } else { model::tune::block() };
         let mut lg = vec![0.0f32; if last { nv } else { np * nv }];
         // with MTP, log the prompt's hidden rows as the server does (its MTP start reads them)
         if last && d > 0 {
             m.log_hidden();
         }
+        let tp = Instant::now();
         let read = if last {
-            m.prefill_blocks(&tokens[..np - 1], block.max(1), false, &mut |_, _| {})
+            m.prefill_blocks(&tokens[..np - 1], blk, false, &mut |_, _| {})
                 .and_then(|_| m.prefill(&tokens[np - 1..], (np - 1) as u32, &mut lg))
         } else {
             m.prefill(&tokens, 0, &mut lg)
@@ -171,6 +230,8 @@ fn main() {
             eprintln!("prefill failed: {e}");
             std::process::exit(1);
         }
+        let pf = tp.elapsed().as_secs_f64();
+        eprintln!("prefill {np} tokens in {pf:.3} s = {:.0} tok/s", np as f64 / pf);
         let lg_last = if last { 0 } else { (np - 1) * nv };
         // TORC_PIPE_PULL=1: the prompt on two machines and the reply on this one, with the worker's layer states pulled
         // back
@@ -182,6 +243,26 @@ fn main() {
         }
         let mut t = argmax(&lg[lg_last..lg_last + nv]) as u32;
         let mut ids: Vec<u32> = Vec::with_capacity(ng + 16);
+        // TORC_PROF: the phase tables still hold the prompt's work; dump it per prefill token before the reset
+        // (the decode report below keeps reading the same tables, just from here on)
+        if model::switches::on("TORC_PROF") {
+            for (name, phases, table) in model::phase_tables() {
+                let parts: Vec<String> = phases
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| table[*i].load(std::sync::atomic::Ordering::Relaxed) > 0)
+                    .map(|(i, p)| {
+                        format!(
+                            "{p} {:.2}",
+                            table[i].load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e3 / (pf * 1e6)
+                        )
+                    })
+                    .collect();
+                if !parts.is_empty() {
+                    eprintln!("prefill ms per token {name}: {}", parts.join(", "));
+                }
+            }
+        }
         // from here on the profile tables hold the reply's work alone, without the prompt's
         m.prof = Default::default();
         for a in &model::pipe::TRIP {
@@ -202,7 +283,116 @@ fn main() {
         // machine runs its half of the MTP block's draft for p + 1 inside a revertible step. When p's logits come back,
         // a right draft goes to the worker at once; a wrong one is dropped and the true token's half is run. The worker
         // only ever sees the true tokens, and the ids must equal those of plain gen.
-        if args.iter().any(|a| a == "pipespec") {
+        if let Some(df) = df.as_mut() {
+            // one block pass proposes dmax tokens (at most the draft's block_size - 1 mask rows); the pass keeps the
+            // greedy-matching prefix plus the verify block's own bonus token
+            let kmax = args
+                .iter()
+                .find_map(|a| a.strip_prefix("dmax="))
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(df.block_size - 1)
+                .min(df.block_size - 1);
+            eprintln!(
+                "dflash: {} draft layers, block {}, features from layers {:?}",
+                df.h.n_layer, df.block_size, df.target_layers
+            );
+            let f = m.dflash_features();
+            // dflash-dump=PATH: the prompt's feature rows and the first two passes' rows, proposals and drafts, for
+            // checking the draft block against an offline reference
+            let mut dout = args
+                .iter()
+                .find_map(|a| a.strip_prefix("dflash-dump="))
+                .map(|p| std::io::BufWriter::new(std::fs::File::create(p).expect("dflash dump")));
+            if let Some(d) = dout.as_mut() {
+                use std::io::Write;
+                let nl = df.target_layers.len() as u32;
+                let dmd = m.h.d_model as usize;
+                let nr = f.len() / nl as usize / dmd;
+                // a capped capture hands back only the window's tail: nr counts those rows, they sit at the end of
+                // the prompt (positions np - nr..np)
+                let hdr: [u32; 6] = [nr as u32, nl, m.h.d_model, m.h.n_rot, kmax as u32, df.block_size as u32];
+                put_u32s(d, &hdr);
+                d.write_all(bytemuck_cast(&f)).unwrap();
+            }
+            let nr = f.len() / (df.target_layers.len() * m.h.d_model as usize);
+            df.inject(&f, nr, np - nr).expect("dflash prompt rows");
+            t1 = Instant::now();
+            let mut p = np; // position of t
+            let mut vl: Vec<f32> = Vec::new();
+            let (mut passes, mut drafted, mut accepted) = (0usize, 0usize, 0usize);
+            // seconds spent in: the draft block, the verify with its commit, and the injection of the kept rows
+            let mut tm = [0.0f64; 3];
+            while ids.len() < ng {
+                ids.push(t);
+                let mut k = kmax.min((n_ctx as usize).saturating_sub(p + 1));
+                passes += 1;
+                let tk = Instant::now();
+                let (mut drafts, confs) = df.propose(&m.w, t, p as u32, k).expect("dflash propose");
+                if dconf > 0.0 {
+                    // the drafter's own softmax: from the first proposal it doubts onward, drop the tail — verifying
+                    // a row the draft itself expects to miss is pure cost
+                    if let Some(j) = confs.iter().position(|c| *c < dconf) {
+                        drafts.truncate(j);
+                    }
+                    k = drafts.len();
+                }
+                tm[0] += tk.elapsed().as_secs_f64();
+                let mut input = vec![t];
+                input.extend_from_slice(&drafts);
+                vl.resize(input.len() * nv, 0.0);
+                let tk = Instant::now();
+                m.verify(&input, p as u32, &mut vl).expect("verify");
+                let mut acc = 0;
+                while acc < k && argmax(&vl[acc * nv..(acc + 1) * nv]) as u32 == drafts[acc] {
+                    acc += 1;
+                }
+                let bonus = argmax(&vl[acc * nv..(acc + 1) * nv]) as u32;
+                m.commit(acc + 1);
+                tm[1] += tk.elapsed().as_secs_f64();
+                // the pass's kept rows go into the draft cache: the capture holds one input.len() row block per
+                // feature layer, and the first acc + 1 rows of each are the kept positions
+                let tk = Instant::now();
+                let f = m.dflash_features();
+                if let Some(d) = dout.as_mut() {
+                    use std::io::Write;
+                    if passes <= 2 {
+                        let hdr: [u32; 3] = [p as u32, input.len() as u32, (acc + 1) as u32];
+                        put_u32s(d, &hdr);
+                        put_u32s(d, &input);
+                        put_u32s(d, &drafts);
+                        d.write_all(bytemuck_cast(&f)).unwrap();
+                    }
+                }
+                let dmd = m.h.d_model as usize;
+                let nf = df.target_layers.len();
+                let mut kept = Vec::with_capacity(nf * (acc + 1) * dmd);
+                for i in 0..nf {
+                    for r in 0..acc + 1 {
+                        kept.extend_from_slice(&f[i * input.len() * dmd + r * dmd..][..dmd]);
+                    }
+                }
+                df.inject(&kept, acc + 1, 0).expect("dflash inject");
+                tm[2] += tk.elapsed().as_secs_f64();
+                drafted += k;
+                accepted += acc;
+                ids.extend_from_slice(&drafts[..acc]);
+                p += acc + 1;
+                t = bonus;
+            }
+            ids.truncate(ng);
+            let inv = 1e3 / passes.max(1) as f64;
+            eprintln!(
+                "ms a pass: draft block {:.2}, verify and commit {:.2}, inject {:.2}",
+                tm[0] * inv,
+                tm[1] * inv,
+                tm[2] * inv
+            );
+            eprintln!(
+                "dflash: {passes} passes, {accepted} of {drafted} drafts kept ({:.0}%), {:.2} tokens a pass",
+                100.0 * accepted as f64 / drafted.max(1) as f64,
+                ng as f64 / passes.max(1) as f64
+            );
+        } else if args.iter().any(|a| a == "pipespec") {
             m.mtp_note(&tokens).expect("note");
             m.mtp_note(&[t]).expect("note");
             let mut rows: Vec<u32> = tokens[1..].to_vec();
@@ -544,6 +734,10 @@ fn main() {
                 eprintln!("{name} ms/generated token: {}", parts.join(", "));
             }
         }
+        if let Some((w, g)) = model::npu::stats() {
+            eprintln!("npu: {g} graphs, {w:.3} s CPU waited on the NPU");
+        }
+        model::npu::write_profile(m.h.n_layer, m.h.n_expert);
         return;
     }
     // spec=SEED: the MTP verification path, teacher-forced. It runs passes of [token, d drafts] (d random in 0..=8),

@@ -29,6 +29,8 @@ const SWITCHES_MD: &str = include_str!("../../SWITCHES.md");
 pub(crate) const LOAD_SECONDS: u64 = 600;
 const MAX_ROUNDS: usize = 8;
 const MAX_ATTACH_BYTES: u64 = 4 << 20;
+/// The largest picture the Image button takes: the engine fits any picture to its own grid, so more is only bytes
+const MAX_IMAGE_BYTES: u64 = 20 << 20;
 const CHAT_FORMAT: &str = "torc-chat-1";
 const SPLASH: Duration = Duration::from_millis(1500);
 
@@ -547,11 +549,16 @@ impl Shell {
         let threads = s["threads"].as_str().map_or_else(|| s["threads"].to_string(), str::to_string);
         let mut cmd = Command::new(&exe);
         without_app_vars(&mut cmd);
-        cmd.args([model.as_str(), &port.to_string(), &threads, &ctx.to_string()])
-            .envs(server_switches(&s))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+        cmd.args([model.as_str(), &port.to_string(), &threads, &ctx.to_string()]).envs(server_switches(&s));
+        // the Vision tick: the vision file beside the model, when there is one
+        // one machine only: the second machine's layers would read a picture's positions as plain text
+        if s["vision"] == true
+            && s["worker"].as_str().unwrap_or("").trim().is_empty()
+            && let Some(mm) = vision_file(&model)
+        {
+            cmd.env("TORC_MMPROJ", mm);
+        }
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -586,7 +593,7 @@ impl Shell {
                 }
                 watch_exit(app, child);
                 let name = Path::new(&model).file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                return json!({"ok": true, "name": name});
+                return json!({"ok": true, "name": name, "vision": served_vision(port)});
             }
             std::thread::sleep(Duration::from_secs(1));
         }
@@ -791,6 +798,128 @@ impl Shell {
 
 // ---- the page's calls
 
+/// The pictures the engine reads (its decoder takes JPEG and PNG)
+const IMAGE: [&str; 3] = ["jpg", "jpeg", "png"];
+
+/// Whether `file` is named as a picture the engine reads.
+fn is_image(file: &Path) -> bool {
+    file.extension().and_then(|e| e.to_str()).is_some_and(|e| IMAGE.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// A picture for a message: its name, where it is, and its bytes as a data: URL, which is how a chat request carries
+/// it.
+fn read_image(file: &str) -> Value {
+    use base64::Engine as _;
+    let path = Path::new(file);
+    if !is_image(path) {
+        return json!({"ok": false, "error": "not a JPEG or PNG"});
+    }
+    match std::fs::metadata(path) {
+        Ok(m) if m.len() > MAX_IMAGE_BYTES => json!({"ok": false, "error": "over 20 MB"}),
+        Ok(_) => match std::fs::read(path) {
+            Ok(bytes) => {
+                let png = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"));
+                let mime = if png { "image/png" } else { "image/jpeg" };
+                let url = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes));
+                json!({"ok": true, "name": path.file_name().map(|n| n.to_string_lossy()), "path": file, "url": url})
+            }
+            Err(e) => json!({"ok": false, "error": e.to_string()}),
+        },
+        Err(e) => json!({"ok": false, "error": e.to_string()}),
+    }
+}
+
+/// A picture of the chat's, in the system's own viewer. Pictures only: the page passes a path, and nothing else is
+/// opened from here.
+fn open_file(file: &str) -> Value {
+    let path = Path::new(file);
+    if !is_image(path) || !path.is_file() {
+        return json!({"ok": false, "error": "not a picture that is there"});
+    }
+    #[cfg(windows)]
+    let mut cmd = Command::new("cmd");
+    #[cfg(windows)]
+    cmd.args(["/C", "start", ""]).arg(path);
+    #[cfg(target_os = "macos")]
+    let mut cmd = Command::new("open");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = Command::new("xdg-open");
+    #[cfg(not(windows))]
+    cmd.arg(path);
+    match jobs::quiet(&mut cmd).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+        Ok(_) => json!({"ok": true}),
+        Err(e) => json!({"ok": false, "error": e.to_string()}),
+    }
+}
+
+/// The vision file (an mmproj GGUF) for a model, from the model's own folder. Many models can share a folder, and a
+/// vision file read by a model it was not trained with gives nonsense, so it has to be recognisably that model's: one
+/// whose name holds the model's own name (`mmproj-Qwen3.6-35B-A3B-F16.gguf` for `qwen3.6-35b-a3b-q4_0.torc`), or the
+/// only one in a folder that holds only that model.
+fn vision_file(model: &str) -> Option<PathBuf> {
+    let model = Path::new(model);
+    let dir = model.parent()?;
+    let files: Vec<PathBuf> =
+        std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_file()).collect();
+    let lower = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let mut vision: Vec<&PathBuf> =
+        files.iter().filter(|p| lower(p).contains("mmproj") && lower(p).ends_with(".gguf")).collect();
+    vision.sort();
+    let core = model_core(&lower(model));
+    let alnum = |s: &str| s.chars().filter(char::is_ascii_alphanumeric).collect::<String>();
+    if !core.is_empty()
+        && let Some(v) = vision.iter().find(|v| alnum(&lower(v)).contains(&core))
+    {
+        return Some((*v).clone());
+    }
+    let models = files
+        .iter()
+        .filter(|p| {
+            let n = lower(p);
+            !n.contains("mmproj") && (n.ends_with(".torc") || n.ends_with(".gguf"))
+        })
+        .count();
+    (models == 1 && vision.len() == 1).then(|| vision[0].clone())
+}
+
+/// A model file's name without its quantisation and extension, letters and digits only: `qwen3.6-35b-a3b-q4_0.torc`
+/// is `qwen3635ba3b`. Empty when nothing is left to recognise.
+fn model_core(name: &str) -> String {
+    let stem = name.trim_end_matches(".torc").trim_end_matches(".gguf");
+    let quant = |t: &str| {
+        let t = t.trim_start_matches('i');
+        (t.starts_with('q') && t[1..].starts_with(|c: char| c.is_ascii_digit()))
+            || ["ud", "f16", "bf16", "f32", "mxfp4"].contains(&t)
+    };
+    let mut core = String::new();
+    for t in stem.split(['-', '_']) {
+        if quant(t) {
+            break;
+        }
+        core.extend(t.chars().filter(char::is_ascii_alphanumeric));
+    }
+    if core.len() < 6 { String::new() } else { core }
+}
+
+/// Whether the engine on `port` reads pictures: /v1/models says so (`vision`). An engine from before vision says
+/// nothing, which is no.
+fn served_vision(port: u16) -> bool {
+    let Ok(mut s) = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(2)) else {
+        return false;
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut got = Vec::new();
+    if s.write_all(b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .and_then(|_| s.read_to_end(&mut got))
+        .is_err()
+    {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&got);
+    let body = text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    serde_json::from_str::<Value>(body).is_ok_and(|v| v["data"][0]["vision"] == true)
+}
+
 /// A file or folder dialog; a folder dialog opens at `start`.
 fn pick(app: &AppHandle, kind: &str, start: PathBuf) -> Value {
     const TEXT: [&str; 17] = [
@@ -816,6 +945,14 @@ fn pick(app: &AppHandle, kind: &str, start: PathBuf) -> Value {
         .filter_map(|p| p.into_path().ok())
         .map(|p| p.display().to_string())
         .collect(),
+        "image" => d
+            .add_filter("Picture", &IMAGE)
+            .blocking_pick_files()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|p| p.into_path().ok())
+            .map(|p| p.display().to_string())
+            .collect(),
         _ => d
             .add_filter("Text", &TEXT)
             .blocking_pick_files()
@@ -872,6 +1009,9 @@ async fn call(app: AppHandle, shell: State<'_, Arc<Shell>>, name: String, args: 
             pick(&app, a(0).as_str().unwrap_or("text"), start)
         }
         "readText" => read_text(a(0).as_str().unwrap_or("")),
+        "readImage" => read_image(a(0).as_str().unwrap_or("")),
+        "openFile" => open_file(a(0).as_str().unwrap_or("")),
+        "visionFile" => json!({"file": vision_file(a(0).as_str().unwrap_or("")).map(|p| p.display().to_string())}),
         "saveText" => save_text(&app, a(0).as_str().unwrap_or(""), a(1).as_str().unwrap_or("code.txt")),
         "load" => shell.load(&app),
         "unload" => {
@@ -1132,6 +1272,43 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    use super::{model_core, vision_file};
+
+    /// A vision file is recognised by the model's own name: the quantisation and extension don't count, and another
+    /// model in the same folder doesn't match
+    #[test]
+    fn a_vision_file_goes_with_its_own_model() {
+        assert_eq!(model_core("qwen3.6-35b-a3b-q4_0.torc"), "qwen3635ba3b");
+        assert_eq!(model_core("qwen3.6-35b-a3b-ud-q4_k_xl.gguf"), "qwen3635ba3b");
+        assert_eq!(model_core("qwen3-30b-a3b-instruct-2507-q4_0.torc"), "qwen330ba3binstruct2507");
+        assert_eq!(model_core("model.gguf"), "");
+        let dir = std::env::temp_dir().join(format!("torc-vision-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = [
+            "qwen3.6-35b-a3b-q4_0.torc",
+            "qwen3-30b-a3b-instruct-2507-q4_0.torc",
+            "mmproj-Qwen_Qwen3.6-35B-A3B-f16.gguf",
+        ];
+        for f in names {
+            std::fs::write(dir.join(f), b"").unwrap();
+        }
+        let name =
+            |p: Option<std::path::PathBuf>| p.and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()));
+        let of = |m: &str| name(vision_file(&dir.join(m).display().to_string()));
+        assert_eq!(of(names[0]).as_deref(), Some(names[2]));
+        assert_eq!(of(names[1]), None, "another model's vision file");
+        // a folder of its own: its one vision file, whatever it is called
+        let own = dir.join("own");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join("model.gguf"), b"").unwrap();
+        std::fs::write(own.join("mmproj-F16.gguf"), b"").unwrap();
+        assert_eq!(
+            name(vision_file(&own.join("model.gguf").display().to_string())).as_deref(),
+            Some("mmproj-F16.gguf")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn env_keeps_only_switches() {
         let env = serde_json::json!({"TORC_NPU": "1", "PATH": "x", "TORC_X": 1, "torc_lower": "1", "TORC_": "1"});

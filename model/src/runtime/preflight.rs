@@ -55,6 +55,11 @@ fn has_experts(f: &File, l: u32) -> bool {
 /// The checks, on a file as read (or as a GGUF would become, format::convert::plan_gguf).
 pub fn check(f: &File) -> Result<Preflight> {
     let arch = f.header.arch.clone();
+    // a drafter is not a model: it has no token_embd and no output of its own, so it loads as a drafter and saying so
+    // beats the "isn't one ToRc runs yet" message, which would tell the reader the file is unsupported
+    if arch == "dflash" {
+        return err("its architecture is dflash: a drafter, not a model — pass it as dflash=<file> to a Ling 3.0 run");
+    }
     if !models::ARCHS.contains(&arch.as_str()) {
         let named = if arch.is_empty() { "unnamed" } else { arch.as_str() };
         return err(format!(
@@ -75,7 +80,10 @@ pub fn check(f: &File) -> Result<Preflight> {
     } else {
         models::gptoss::gptoss::OssHp::from_meta(&f.metadata)?.n_layer as u32
     };
-    if let Some(l) = (0..layers).find(|&l| !has_experts(f, l)) {
+    // the qwen4exp MTP block shipped on its own (the release's mtp-*.gguf sidecar): it holds that one block, not
+    // the model, and loads through TORC_MTP_FILE - the per-layer experts check describes a model
+    let sidecar = f.tensors.iter().any(|t| t.name.ends_with("nextn.eh_proj.weight"));
+    if !sidecar && let Some(l) = (0..layers).find(|&l| !has_experts(f, l)) {
         let which =
             if arch == "gemma4" { " (of Gemma 4, ToRc runs the 26B-A4B, not the dense models yet)" } else { "" };
         return err(format!(

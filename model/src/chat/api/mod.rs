@@ -49,6 +49,9 @@ pub struct Chat {
     /// OpenAI's penalties on the reply's own tokens: presence once a token has appeared, frequency per time
     pub presence_penalty: f32,
     pub frequency_penalty: f32,
+    /// whether a reply may make more than one tool call (OpenAI's parallel_tool_calls, Anthropic's
+    /// tool_choice.disable_parallel_tool_use the other way round). Off, the reply ends at its first finished call
+    pub parallel: bool,
 }
 
 /// The tokens a reply cost, as both APIs report them.
@@ -151,6 +154,7 @@ pub fn from_chat_completions(req: &Value) -> Chat {
         seed: req["seed"].as_u64(),
         presence_penalty: req["presence_penalty"].as_f64().unwrap_or(0.0) as f32,
         frequency_penalty: req["frequency_penalty"].as_f64().unwrap_or(0.0) as f32,
+        parallel: req["parallel_tool_calls"].as_bool().unwrap_or(true),
     }
 }
 
@@ -207,6 +211,33 @@ mod tests {
     }
 
     #[test]
+    fn messages_request_carries_a_picture() {
+        // an image block of either source shape has to reach the vision path, which reads content parts and the
+        // order of pictures from them: a dropped block would answer about the words alone and never say so
+        let c = from_messages(&json!({"max_tokens": 8, "messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": "before"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "aGk="}},
+                {"type": "text", "text": "after"},
+                {"type": "image", "source": {"type": "url", "url": "https://x/y.png"}}]},
+            {"role": "user", "content": [{"type": "image", "source": {"type": "base64", "data": "aGk="}}]}]}));
+        assert_eq!(
+            c.msgs[0]["content"],
+            json!([
+                {"type": "text", "text": "before"},
+                {"image_url": {"url": "data:image/jpeg;base64,aGk="}},
+                {"type": "text", "text": "after"},
+                {"image_url": {"url": "https://x/y.png"}}])
+        );
+        assert_eq!(c.msgs[1]["content"], json!([{"image_url": {"url": "data:image/png;base64,aGk="}}]));
+        assert_eq!(
+            crate::chat::format::images_of(&c.msgs),
+            ["data:image/jpeg;base64,aGk=", "https://x/y.png", "data:image/png;base64,aGk="],
+            "the pictures arrive in the order their blocks did"
+        );
+    }
+
+    #[test]
     fn responses_request() {
         let req = json!({
             "model": "x", "instructions": "You are a coder.", "stream": true, "reasoning": {"effort": "low"},
@@ -232,6 +263,21 @@ mod tests {
         );
         assert_eq!(c.tools.len(), 1);
         assert_eq!((c.think, c.show_reasoning), (Some(true), false));
+    }
+
+    #[test]
+    fn one_tool_call_is_asked_the_three_ways() {
+        // more than one call is allowed unless the request says otherwise, in each API's own words
+        let m = json!([{"role": "user", "content": "hi"}]);
+        let chat = |v: Value| from_chat_completions(&json!({"messages": m, "parallel_tool_calls": v})).parallel;
+        assert_eq!((chat(Value::Null), chat(json!(true)), chat(json!(false))), (true, true, false));
+        let resp = |v: Value| from_responses(&json!({"input": "hi", "parallel_tool_calls": v})).parallel;
+        assert_eq!((resp(Value::Null), resp(json!(true)), resp(json!(false))), (true, true, false));
+        let msgs = |tc: Value| from_messages(&json!({"max_tokens": 8, "messages": m, "tool_choice": tc})).parallel;
+        assert!(msgs(Value::Null));
+        assert!(msgs(json!({"type": "auto"})));
+        assert!(msgs(json!({"type": "auto", "disable_parallel_tool_use": false})));
+        assert!(!msgs(json!({"type": "any", "disable_parallel_tool_use": true})));
     }
 
     fn events(s: &str) -> Vec<Value> {

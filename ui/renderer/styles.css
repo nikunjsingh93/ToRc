@@ -65,6 +65,8 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .badge.good { background: var(--good-soft); color: var(--good); border-color: transparent; }
 .badge.warn { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
 .badge.accent { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+.badge.image { cursor: pointer; }
+.term .pic { cursor: pointer; text-decoration: underline; }
 .info { width: 20px; height: 20px; border-radius: 50%; border: 1px solid var(--line); background: var(--panel); color: var(--ink3);
   font: 600 11.5px var(--display); cursor: pointer; flex: none; line-height: 1; }
 .info:hover, .info.on { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }

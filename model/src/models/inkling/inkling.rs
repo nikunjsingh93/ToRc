@@ -208,11 +208,11 @@ struct ILayer {
 /// values, attention output, the experts' output), oldest first.
 struct Pass {
     kc: crate::attn::KvCache,
-    cap: usize,
     hist: Vec<f32>,
-    /// TORC_GPU_ATTN=1 (gpu builds): the same keys and values at 16 bits with a scale a row, as the GPU tier takes
-    /// them (gpu::run_block_ink), kept beside kc
-    gkv: Option<crate::attn::KvCache>,
+    /// TORC_GPU_ATTN=1 (gpu builds) on a pass that keeps every position: the GPU tier may take a share of its prompt
+    /// blocks' attention, reading kc itself (gpu::run_block_ink)
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    card: bool,
 }
 
 /// Whether prompt blocks' attention may go to the GPU tier (a gpu build with TORC_GPU_ATTN=1).
@@ -607,9 +607,8 @@ impl Ink {
         // a layer pass's state: the passes after the first come after the layers, a looped stretch at a time. A
         // sliding-window pass reads only its last `window` positions, so it keeps a ring of window + a block +
         // RING_SLACK of them (the cache is indexed by position modulo its length everywhere), not the whole context:
-        // at 32k positions the 40 such passes would otherwise hold 10.7 GB. TORC_INK_RING=0 keeps every position;
-        // so does the GPU tier, whose 16-bit copy shares the index
-        // the GPU tier's Inkling kernel is written for this file's shape: 16 numbers a relative vector, a bias table
+        // at 32k positions the 40 such passes would otherwise hold 10.7 GB. TORC_INK_RING=0 keeps every position.
+        // The GPU tier's Inkling kernel is written for this file's shape: 16 numbers a relative vector, a bias table
         // 1024 back
         let card = gpu_attn() && h.n_rel == 16 && h.extent == 1024;
         if gpu_attn() && !card {
@@ -617,13 +616,17 @@ impl Ink {
                 "TORC_GPU_ATTN: this Inkling file's attention shape isn't one the GPU tier runs; the CPU does it"
             );
         }
+        // the cache's format: TORC_KV, else int8 with a scale a row (a quarter of f32's bytes to read for each token
+        // written, which is most of writing at depth, for about the drift f32 shows). With TORC_GPU_ATTN the card
+        // reads every pass's prompt blocks from this cache (int8 or 16-bit rows), and the shared engine runs the
+        // CPU's share of each block; the tier reads rows by position, so with it the sliding-window passes keep every
+        // position too (no ring: at 32k about 2.7 GB more at int8), and an f32 cache, which it leaves to the CPU,
+        // keeps its rings
+        let kvf = crate::attn::kv_switch()?.unwrap_or(crate::attn::KvFmt::I8);
+        let card = card && kvf != crate::attn::KvFmt::F32;
         let ring = (!crate::switches::is("TORC_INK_RING", "0") && !card)
             .then_some((h.window + BLOCK_MAX + RING_SLACK).next_multiple_of(256))
             .filter(|&c| c < n_ctx as usize);
-        // the cache's format: TORC_KV, else int8 with a scale a row (a quarter of f32's bytes to read for each token
-        // written, which is most of writing at depth, for about the drift f32 shows). With TORC_GPU_ATTN the card
-        // keeps its 16-bit copy beside it, and the shared engine runs the CPU's share of each block
-        let kvf = crate::attn::kv_switch()?.unwrap_or(crate::attn::KvFmt::I8);
         let span = h.loop_end - h.loop_start;
         let pass = (0..h.n_pass)
             .map(|s| {
@@ -634,12 +637,7 @@ impl Ink {
                 };
                 let mut kc = crate::attn::KvCache::with_fmt(h.n_head_kv, h.head_dim, cap, kvf);
                 kc.ring = cap < n_ctx as usize;
-                Pass {
-                    cap,
-                    hist: vec![0.0; 3 * (2 * kvd + 2 * dm)],
-                    gkv: card.then(|| crate::attn::KvCache::with(h.n_head_kv, h.head_dim, cap, true)),
-                    kc,
-                }
+                Pass { hist: vec![0.0; 3 * (2 * kvd + 2 * dm)], card: card && !kc.ring, kc }
             })
             .collect();
         let tok_norm = w.need("token_embd_norm.weight")?.f32s()?;
@@ -686,12 +684,6 @@ impl Ink {
             at += n;
         }
         Ok(())
-    }
-
-    /// Whether the state a saved chat needs is all in the passes' caches and the convolution state (not with the GPU
-    /// tier, which keeps a 16-bit copy of the keys and values beside them).
-    pub fn saves_whole_state(&self) -> bool {
-        self.pass.iter().all(|p| p.gkv.is_none())
     }
 
     /// The positions of pass `s`'s cache a sequence going on from `npos` reads: every one before it on a full pass,
@@ -877,8 +869,8 @@ impl Ink {
                 let mut x = vec![0.0f32; n * dm];
                 let mut row = vec![0.0f32; emb.shape().0];
                 for (t, &tok) in tokens.iter().enumerate() {
-                    if crate::vision::is_row(tok) {
-                        if !crate::vision::copy_row(tok, &mut x[t * dm..(t + 1) * dm]) {
+                    if crate::legacy_vision::is_row(tok) {
+                        if !crate::legacy_vision::copy_row(tok, &mut x[t * dm..(t + 1) * dm]) {
                             return err("an image in the prompt is no longer known (send it again)");
                         }
                         continue;
@@ -1084,18 +1076,9 @@ impl Ink {
         convolve(&mut kk, n, kvd, &ly.k_conv, (!swa).then_some((&ktap[..], nkv)), hk);
         convolve(&mut vv, n, kvd, &ly.v_conv, (!swa).then_some((&vtap[..], nkv)), hv);
         // the clips and norms, the keys and values into the cache
-        let cap = st.cap;
         {
             let (qp, rp) = (SyncPtr::new(&mut q), SyncPtr::new(&mut rel));
             let (kp, vp) = (SyncPtr::new(&mut kk), SyncPtr::new(&mut vv));
-            let gk = st.gkv.as_mut().map(|g| {
-                (
-                    SyncPtr::new(&mut g.k16),
-                    SyncPtr::new(&mut g.v16),
-                    SyncPtr::new(&mut g.k_scale),
-                    SyncPtr::new(&mut g.v_scale),
-                )
-            });
             each(n, &|t| {
                 let pos = pos0 as usize + t;
                 // the full-attention layers' queries grow slowly with the position
@@ -1117,17 +1100,6 @@ impl Ink {
                     let vh = &mut vt[g * hd..(g + 1) * hd];
                     let c = vh.to_vec();
                     rms(vh, &c, h.eps);
-                }
-                for g in (0..nkv).filter(|_| gk.is_some()) {
-                    let slot = (g * cap + pos % cap) * hd;
-                    if let Some((k16, v16, ks, vs)) = gk {
-                        let r = g * cap + pos % cap;
-                        // SAFETY: as above, the position's rows of the 16-bit copy
-                        unsafe {
-                            *ks.at(r) = crate::attn::quant16(&kt[g * hd..(g + 1) * hd], k16.slice(slot, hd));
-                            *vs.at(r) = crate::attn::quant16(&vt[g * hd..(g + 1) * hd], v16.slice(slot, hd));
-                        }
-                    }
                 }
             });
         }
@@ -1156,15 +1128,17 @@ impl Ink {
                 ext: h.extent,
                 sink: &sink[a * nh..b * nh],
             };
-            // TORC_GPU_ATTN=1: the card takes the block's first tokens from its 16-bit copy, the shared engine the rest
+            // TORC_GPU_ATTN=1: the card takes the block's first tokens, reading this cache, the shared engine the rest;
+            // from the first block on (Inkling's short prompts gain from the card too, unlike the shared default)
             #[cfg(feature = "gpu")]
-            let on_gpu = match st.gkv.as_ref() {
-                Some(gkv) => {
+            let on_gpu = match st.card {
+                true => {
                     let ink = crate::gpu::InkExtras { rel: &rel, relb: &ly.rel_bias, snq: &sink };
                     crate::gpu::run_block_ink(
-                        gkv,
+                        kc,
                         (nh, nkv, hd, scale, win),
                         &ink,
+                        0,
                         &q,
                         qd,
                         n,
@@ -1175,16 +1149,12 @@ impl Ink {
                         },
                     )
                 }
-                None => None,
+                false => None,
             };
             #[cfg(not(feature = "gpu"))]
             let on_gpu: Option<usize> = None;
             match on_gpu {
-                Some(hi) => {
-                    if let Some(gkv) = st.gkv.as_mut() {
-                        gkv.gpu_lo = hi;
-                    }
-                }
+                Some(hi) => st.kc.gpu_lo = hi,
                 None => f.run_block_ex(kc, &q, qd, n, pos0, &mut att, None, Some(&ex(0, n))),
             }
             let gp = SyncPtr::new(&mut att);

@@ -256,7 +256,7 @@ impl MtpBlock {
             crate::attn::attn_fill_kv(mw, h, &self.attn, &mut self.kv, pos0, &xn, xq.view(), n)?;
             return Ok(Vec::new());
         }
-        attn_block(mw, h, &self.attn, eng, &mut self.kv, pos0, &xn, xq.view(), &mut x, n)?;
+        attn_block(mw, h, &self.attn, eng, &mut self.kv, pos0, None, &xn, xq.view(), &mut x, n)?;
         if fill {
             return Ok(Vec::new());
         }

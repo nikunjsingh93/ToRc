@@ -1,5 +1,75 @@
 # Changelog
 
+## 0.1.12 (6 December 2026)
+
+**Qwen4-35B-A3B now supported!!!** + speed increases for Flash Next :)
+(Thank you to RainerSC for the initial Qwen4 pull request)
+
+- **Qwen4-35B-A3B** (RainerSC, PR 12): convert the GGUF in the app or with `torc convert-gguf` and go. Its chat
+  template is followed as released, with thinking on and off, and tool calls. Saved chats work with it on one machine
+  and on two.
+- **Ahead of llama.cpp on x86.** On a Core i9-13900K, both at 16 threads (the P-cores, ToRc's default there), Qwen4
+  reads a short prompt at 123 tok/s against llama.cpp b13019's 96 and writes at 20.5 against 17.7. At 16k it reads 113
+  against 83.
+- **Flash Next is now optimised better and a lot faster on x86.** The hyper-connection mixers, the router and the
+  products feeding the sparse attention's indexer and the n-gram embeddings now use AVX2, where before they were plain
+  scalar code. Same results bit for bit. On the 13900K Flash Next now reads more than twice as fast as before (about
+  54 tok/s at 4k).
+- **Long prompts read faster** on Qwen4 and Flash Next: the sparse attention now reads only the positions each token
+  picked, instead of scoring them all and masking the rest. Same results bit for bit.
+- **Faster on ARM too:** tiled mixer products, and SMMLA on by default for the quantised mixers (`TORC_MIX_MM=0`
+  turns it off). Same results. On one Snapdragon X box Qwen4 reads 91 tok/s at 1k and writes 24.8 (llama.cpp:
+  87.7 / 19.8), and with the NPU it reads 101.
+- **Two boxes:** Qwen4 reads about 156 tok/s at 1k on two Snapdragon X mini PCs over USB4, and 165 with the NPU.
+- **The NPU now gets its hot experts on two boxes too.** Each box learns which experts its own layers use, the same
+  way one box does, and puts the most used ones on its NPU from the next load on. Before, two boxes only gave the NPU
+  the dense products. With Qwen4 that reads 6 to 10% faster than two boxes on CPU alone.
+- **Auto-tune works with Qwen4**, on one machine and on two. On most machines the defaults were already the best it
+  found; on a laptop (Ryzen 7840HS) it doubles writing (5.6 to 11.2 tok/s) and on two boxes it reads about 3% faster.
+- Qwen4's MTP draft head comes as its own file (`mtp-Qwen4-35B-A3B-Q8_0.gguf`): point `TORC_MTP_FILE` at it and set
+  `TORC_MTP`. It's off by default, as it didn't write any faster on the replies we tried.
+- PERFORMANCE.md now has Qwen4-35B-A3B tables (13900K, laptop, one and two Snapdragon X boxes) and Flash Next
+  figures for the 13900K.
+
+Known: pull mode (`TORC_PIPE_PULL=1`, the reply on one machine) isn't there yet for Qwen4 and Flash Next; on two
+machines they use both for the whole chat.
+
+## 0.1.11 (5 December 2026)
+
+Fixes for agent clients
+(Thank you to salamzayed for a clear report, issue #13)
+
+- `parallel_tool_calls: false` is now honoured: a reply makes one tool call at most, as OpenAI and llama-server do,
+  and ends right after it. Anthropic's `disable_parallel_tool_use` works the same way.
+- When a client disconnects while the server is still reading its prompt, the server now stops at the next block
+  instead of reading the whole prompt for nobody. What it read is kept, so the same prompt sent again carries on
+  from there.
+- Non-streamed replies now stop when their client disconnects too (before, they ran on to `max_tokens`).
+- In the app, Stop now also works while a long prompt is being read, instead of only once the reply has started.
+- New switch `TORC_CANCEL_ON_CLOSE=0` turns this off, for scripts that close their side of the connection and then
+  wait for the reply.
+
+## 0.1.10 (1 December 2026)
+
+Pictures and Ling 3.0 come to ToRc + substantive autotune improvements!!!
+(Thank you to RainerSC for two pull requests)
+
+- Pictures: Qwen3.6-35B-A3B now reads pictures with its vision file (the mmproj GGUF beside the model). Start the
+  server with `TORC_MMPROJ=<file>` and send JPEG or PNG pictures in a chat request the OpenAI way (`image_url`).
+  Paving the way for future vision models!!!
+- Pictures in the app: a Vision option is now available when a vision file sits next to the model.
+- Ling 3.0 (RainerSC): Ling-3.0-tiny (inclusionAI's Q4_K_M GGUF).
+- **Auto-tune now works with every model.** Inkling 2, Gemma 4 and gpt-oss could not be tuned before; now they can.
+  Each model still runs on known good /safe defaults without it. (Measured on the machines we have: Inkling writes
+  about 7% faster on a laptop, and on two Snapdragon X boxes reads about 14% faster on short prompts and 8% at 1k;
+  Gemma 4 writes about 10% faster and gpt-oss about 8%. PERFORMANCE.md will be updated later.)
+- Auto-tune may take from about ten minutes to most of an hour, depending on the model and system in question; the
+  README and the app now say so.
+- Inkling's GPU attention now reads the same int8 attention cache as the CPU, instead of keeping a 16-bit copy of its
+  own on the card.
+- PERFORMANCE.md now names the Flash Next file the two-box figures were measured with: ggml-org's IQ4_NL GGUF, and
+  has Ling-3.0-tiny figures.
+
 ## 0.1.9 (27 November 2026)
 
 Inkling 2 Mini comes to ToRc!!!

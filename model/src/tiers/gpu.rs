@@ -26,7 +26,8 @@
 //!
 //! A shape the generic kernel is slower on has a kernel file of its own, and Kern::of is the table that says which
 //! shape runs on which: head dim 256 with 8 query heads per KV head at int8 (the Qwen 35B's full-attention layers) on
-//! gpu_attn_gqa8.wgsl, MLA's absorbed head (one KV head of 576: GLM-4.7-Flash, Moonlight) on gpu_attn_mla.wgsl. Work
+//! gpu_attn_gqa8.wgsl, MLA's absorbed head (one KV head of 576: GLM-4.7-Flash, Moonlight) on gpu_attn_mla.wgsl, and
+//! Inkling's shapes (a bias by distance and a sink per query on every score) on gpu_attn_ink.wgsl. Work
 //! for one model goes in that model's kernel file, not in the generic one, which every other shape runs through. The
 //! host code here (run_block) is the same for every kernel, and each share is kept per adapter, kernel and shape, so
 //! nothing one shape learns reaches another.
@@ -98,6 +99,8 @@ enum Kern {
     Gqa8,
     /// gpu_attn_mla.wgsl: one KV head of 576 (MLA's absorbed head: GLM-4.7-Flash, Moonlight)
     Mla,
+    /// gpu_attn_ink.wgsl: Inkling's shapes (a bias by distance and a sink per query on every score)
+    Ink,
 }
 
 impl Kern {
@@ -109,7 +112,9 @@ impl Kern {
             std::sync::LazyLock::new(|| crate::switches::is("TORC_GPU_KERNEL", "generic"));
         let (hd, g, k16, sink, qsa, ink) = s;
         let plain = window == 0 && !sink && !qsa && !ink;
-        if *GENERIC {
+        if ink {
+            Kern::Ink
+        } else if *GENERIC {
             Kern::Generic
         } else if plain && hd == 256 && g == 8 && !k16 {
             Kern::Gqa8
@@ -125,15 +130,17 @@ impl Kern {
             Kern::Generic => "generic",
             Kern::Gqa8 => "gqa8",
             Kern::Mla => "mla",
+            Kern::Ink => "inkling",
         }
     }
 
     /// An older tune key for this kernel's share (one for all adapters and shapes): read once, so
-    /// a machine starts from what it had learned.
-    fn old_key(self) -> &'static str {
+    /// a machine starts from what it had learned. None for a kernel that never had one.
+    fn old_key(self) -> Option<&'static str> {
         match self {
-            Kern::Generic => "gpu_share_permille_v2",
-            Kern::Gqa8 | Kern::Mla => "gpu_share_permille",
+            Kern::Generic => Some("gpu_share_permille_v2"),
+            Kern::Gqa8 | Kern::Mla => Some("gpu_share_permille"),
+            Kern::Ink => None,
         }
     }
 }
@@ -347,8 +354,9 @@ impl Gpu {
         })
     }
 
-    /// Kernel `k` for shape `s`, compiled on first use. The generic and MLA kernels get the shape's constants in front
-    /// (the generic one lays its rows out by the power of two at or above g, the MLA one by g itself) and keep their
+    /// Kernel `k` for shape `s`, compiled on first use. The generic, Inkling and MLA kernels get the shape's constants
+    /// in front (the generic and Inkling ones lay their rows out by the power of two at or above g, the MLA one by g
+    /// itself) and keep their
     /// sink and pick lines only when the shape has them (an unused binding must not appear in the layout); the gqa8
     /// kernel is its file as it is.
     fn kernel(&mut self, k: Kern, s: Shape) -> &Pipes {
@@ -367,8 +375,12 @@ impl Gpu {
                     );
                     ("gpu_attn_mla", src, 64 / g)
                 }
-                Kern::Generic => {
-                    let body = include_str!("gpu_attn.wgsl")
+                Kern::Generic | Kern::Ink => {
+                    let (label, file) = match k {
+                        Kern::Ink => ("gpu_attn_ink", include_str!("gpu_attn_ink.wgsl")),
+                        _ => ("gpu_attn", include_str!("gpu_attn.wgsl")),
+                    };
+                    let body = file
                         .replace("/*SINK*/", if sink { "" } else { "//" })
                         .replace("/*QSA*/", if qsa { "" } else { "//" })
                         .replace("/*INK*/", if ink { "" } else { "//" });
@@ -378,7 +390,7 @@ impl Gpu {
                         "const HD: u32 = {hd}u;\nconst G: u32 = {g}u;\nconst GP: u32 = {gp}u;\nconst K16: bool = {k16};\nconst KW: u32 = {kw}u;\n\
                         const VC: u32 = {vc}u;\n{body}"
                     );
-                    ("gpu_attn", src, 64 / gp)
+                    (label, src, 64 / gp)
                 }
             };
             let dev = &self.dev;
@@ -407,19 +419,19 @@ impl Gpu {
     /// 0 means adapt switched the GPU off for it (too slow): it stays off.
     fn state(&mut self, at: Use) -> &mut Share {
         if !self.shares.contains_key(&at) {
-            let (k, (hd, g, k16, sink, qsa, ink), windowed) = at;
+            // (an Inkling shape always runs on its own kernel, whose name says so)
+            let (k, (hd, g, k16, sink, qsa, _), windowed) = at;
             let what = format!(
-                "{} {hd}x{g}{}{}{}{}{}",
+                "{} {hd}x{g}{}{}{}{}",
                 k.name(),
                 if k16 { " 16-bit" } else { "" },
                 if sink { " sinks" } else { "" },
                 if qsa { " picks" } else { "" },
-                if ink { " inkling" } else { "" },
                 if windowed { " window" } else { "" }
             );
             let key = format!("gpu_share_permille {} {what}", self.name);
             let learned = crate::tune::get(&key)
-                .or_else(|| crate::tune::get(k.old_key()))
+                .or_else(|| k.old_key().and_then(crate::tune::get))
                 .map(|v| if v == 0 { 0.0 } else { (v as f64 / 1000.0).clamp(SHARE_MIN, 0.95) });
             let share = self.fixed.or(learned).unwrap_or(0.3);
             let how = match (self.fixed, learned) {
@@ -596,19 +608,21 @@ pub fn run_block(
         });
         f.run_block(kv, &q[t0 * qd..], qd, t1 - t0, (pos0 + t0) as u32, o, sel.as_ref());
     };
-    run_with(kv, f.shape(), f.sinks(), None, q, qd, n, pos0, out, &mut cpu)
+    run_with(kv, f.shape(), f.sinks(), None, None, q, qd, n, pos0, out, &mut cpu)
 }
 
 /// Inkling's attention for the GPU (its own CPU attention, inkling.rs): each score also gets the query's distance bias
 /// (rel . relb[d] for d < 1024: rel the block's [n][nh][16], relb the layer's [1024][16]) less the query's sink (snq,
-/// [n][nh]), and the softmax a zero logit beside the keys. kv holds the pass's keys and values at 16 bits, as
-/// KvCache; `cpu(t0, t1, out)` runs tokens t0..t1 of the block on the CPU (the GPU's share is the first tokens).
+/// [n][nh]), and the softmax a zero logit beside the keys. kv is the pass's cache (int8 or 16-bit rows); `cpu(t0, t1,
+/// out)` runs tokens t0..t1 of the block on the CPU (the GPU's share is the first tokens). `from`: the fewest keys a
+/// block must see before the card takes part, in place of the shared default (TORC_GPU_FROM, when given, wins).
 /// None, with nothing done, when the tier is off or does not take the block. Not bit-identical (fast mode).
 #[allow(clippy::too_many_arguments)]
 pub fn run_block_ink(
     kv: &KvCache,
     shape: (usize, usize, usize, f32, usize),
     ink: &InkExtras,
+    from: usize,
     q: &[f32],
     qd: usize,
     n: usize,
@@ -617,7 +631,7 @@ pub fn run_block_ink(
     cpu: &mut dyn FnMut(usize, usize, &mut [f32]),
 ) -> Option<usize> {
     let zeros = vec![0f32; shape.0];
-    run_with(kv, shape, Some(&zeros), Some(ink), q, qd, n, pos0, out, cpu)
+    run_with(kv, shape, Some(&zeros), Some(ink), Some(from), q, qd, n, pos0, out, cpu)
 }
 
 /// Inkling's extras for run_block_ink.
@@ -633,6 +647,7 @@ fn run_with(
     fshape: (usize, usize, usize, f32, usize),
     sinks: Option<&[f32]>,
     ink: Option<&InkExtras>,
+    from_model: Option<usize>,
     q: &[f32],
     qd: usize,
     n: usize,
@@ -641,9 +656,11 @@ fn run_with(
     cpu: &mut dyn FnMut(usize, usize, &mut [f32]),
 ) -> Option<usize> {
     let (min, from) = *LIMITS;
-    // Inkling's blocks go to the card from the first one unless TORC_GPU_FROM says otherwise (its short prompts gain
-    // from the card too, unlike the shared default of 4096 keys)
-    let from = if ink.is_some() && !crate::switches::given("TORC_GPU_FROM") { 0 } else { from };
+    // a model may start the card sooner or later than the shared default; TORC_GPU_FROM, when given, wins
+    let from = match from_model {
+        Some(f) if !crate::switches::given("TORC_GPU_FROM") => f,
+        _ => from,
+    };
     if n < min || pos0 + n < from || OFF.load(Ordering::Relaxed) {
         return None;
     }
@@ -726,13 +743,13 @@ fn run_with(
             let at = (g0 * hd * eb) as u64;
             if k16 {
                 g.queue.write_buffer(&ly.k, at, bytemuck::cast_slice(&kv.k16[r0 * hd..r1 * hd]));
-                g.queue.write_buffer(&ly.v, at, bytemuck::cast_slice(&kv.v16[r0 * hd..r1 * hd]));
+                g.queue.write_buffer(&ly.v, at, bytemuck::cast_slice(kv.v_h16()[r0 * hd..r1 * hd].as_ref()));
             } else {
                 g.queue.write_buffer(&ly.k, at, bytemuck::cast_slice(&kv.k[r0 * hd..r1 * hd]));
-                g.queue.write_buffer(&ly.v, at, bytemuck::cast_slice(&kv.v[r0 * hd..r1 * hd]));
+                g.queue.write_buffer(&ly.v, at, bytemuck::cast_slice(kv.v_bytes()[r0 * hd..r1 * hd].as_ref()));
             }
             g.queue.write_buffer(&ly.ks, (g0 * 4) as u64, bytemuck::cast_slice(&kv.k_scale[r0..r1]));
-            g.queue.write_buffer(&ly.vs, (g0 * 4) as u64, bytemuck::cast_slice(&kv.v_scale[r0..r1]));
+            g.queue.write_buffer(&ly.vs, (g0 * 4) as u64, bytemuck::cast_slice(&kv.v_scales()[r0..r1]));
         }
     }
     let bytes = (m * qd * 4) as u64;

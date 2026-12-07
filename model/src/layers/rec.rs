@@ -23,6 +23,13 @@ const MIN_ROWS: usize = 16;
 /// back to an 11-bit mantissa after each token. A test of how much that rounding moves the model; the bits change.
 pub static REC_F32: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::switches::on("TORC_REC_F32"));
 
+// TORC_GDN_CHUNK=n: tokens per chunk for the KDA recurrence's chunked form, off by default (0) so a run reads the same
+// bits as the sequential kernel. The chunked form reassociates the fp32 accumulation and rounds the fp16 state once per
+// chunk instead of once per token, so its output depends on where each chunk starts: a different prompt block, or a
+// follow-up turn that begins mid-chunk, moves the bits. 32 is the chunk measured to be worth it; anything past the
+// kernel's limit (64) is taken as 64. It replaces the prefill block path's token chain (decode and short verify blocks
+// keep using the sequential step).
+
 /// The rows of a value head's state per recurrence item in rec_core, for `nv` heads of `ds` rows. On ARM64, the whole
 /// head. On x86 the head is halved until there are four items per pool thread or a half would drop below MIN_ROWS:
 /// heads whose alphas are near zero make every product a denormal (each a microcode assist on x86), and smaller items
@@ -80,6 +87,10 @@ pub struct RecLayer {
     /// lfm2moe: a short convolution layer instead of DeltaNet (short_block): in_proj makes b, c and x; the convolution
     /// runs over b x on each channel (conv_taps, [tap][channel]), then is gated by c and goes through out_proj
     pub short: bool,
+    /// bailingmoe3 (Ling): KDA. q, k and v are separate matrices with separate convolutions, the decay is per channel
+    /// (alpha holds d_inner entries per token, kda_products) instead of one per head, and the output norm is gated by
+    /// sigmoid(g_a x) the way hc gates it
+    pub kda: bool,
 }
 
 /// The recurrent state of one layer: the convolution's last d_conv - 1 inputs, the fp16 DeltaNet state (for qwen4exp it
@@ -145,6 +156,38 @@ impl RecLayer {
         let (dm, nv) = (h.d_model as usize, s.n_value_heads as usize);
         let cc = conv_width(h);
         let dc = s.d_conv as usize;
+        if h.kda {
+            // KDA: one convolution each for q, k and v (each [channel][tap] with d_inner channels), laid out in the
+            // same q|k|v channel order as the others' single convolution
+            let d_inner = s.d_inner as usize;
+            let mut conv_taps = vec![0.0; dc * cc];
+            for (part, name) in ["ssm_conv1d_q.weight", "ssm_conv1d_k.weight", "ssm_conv1d_v.weight"].iter().enumerate()
+            {
+                let conv = w.layer(l, name)?.f32s()?;
+                if conv.len() != dc * d_inner {
+                    return err(format!("blk.{l}.{name}: unexpected size"));
+                }
+                for ch in 0..d_inner {
+                    for i in 0..dc {
+                        conv_taps[i * cc + part * d_inner + ch] = conv[ch * dc + i];
+                    }
+                }
+            }
+            return Ok(RecLayer {
+                l,
+                conv_taps,
+                // KDA's dt bias is per channel and its a per head; the decay matrix is ssm_f_a (used at the products,
+                // kda_products), and there is no ssm_alpha
+                dt_bias: w.layer(l, "ssm_dt.bias")?.f32s()?,
+                a: w.layer(l, "ssm_a")?.f32s()?,
+                beta_w: f32_rows(w, l, "ssm_beta.weight", dm, nv)?,
+                alpha_w: Vec::new(),
+                norm_w: w.layer(l, "ssm_norm.weight")?.f32s()?,
+                hc: false,
+                short: false,
+                kda: true,
+            });
+        }
         let conv = w.layer(l, "ssm_conv1d.weight")?.f32s()?;
         if conv.len() != dc * cc {
             return err(format!("blk.{l}.ssm_conv1d.weight: unexpected size"));
@@ -165,6 +208,7 @@ impl RecLayer {
             norm_w: w.layer(l, "ssm_norm.weight")?.f32s()?,
             hc: h.hc > 0,
             short: false,
+            kda: false,
         })
     }
 
@@ -192,8 +236,20 @@ impl RecLayer {
             norm_w: Vec::new(),
             hc: false,
             short: true,
+            kda: false,
         })
     }
+}
+
+/// alpha entries per token: one per value channel (KDA), or one per value head (the others)
+fn n_alpha(h: &Hparams, ly: &RecLayer) -> usize {
+    let s = h.ssm.as_ref().unwrap();
+    if ly.kda { s.d_inner as usize } else { s.n_value_heads as usize }
+}
+
+/// the layer's output projection: KDA layers name it attn_output, the others ssm_out
+fn out_w(ly: &RecLayer) -> &'static str {
+    if ly.kda { "attn_output.weight" } else { "ssm_out.weight" }
 }
 
 /// lfm2moe's short convolution for n tokens in order (n = 1 for a decoded token): in_proj for all n at once, giving
@@ -348,7 +404,7 @@ pub fn commit(h: &Hparams, ly: &RecLayer, st: &mut RecState, kept: usize) {
             &log.mixed[..kept * cc],
             &z,
             &log.beta[..kept * nv],
-            &log.alpha[..kept * nv],
+            &log.alpha[..kept * n_alpha(h, ly)],
             &mut att,
             kept,
             None,
@@ -428,6 +484,69 @@ fn next_products(
     Ok(())
 }
 
+/// bailingmoe3's KDA products for n tokens: separate attn_q, attn_k and attn_v into the convolution's q|k|v order,
+/// ssm_f_a into the raw decay gate fx and ssm_g_a into the output gate z; then each token's beta (a f32 dot per value
+/// head over its normed row) and its per-channel decays: `exp(lb * sigmoid(a_h (f + dt_bias)))`, one entry per value
+/// channel (the state's column the channel decays). lb is negative (kda.gate_lower_bound), so a decays in (0, 1].
+#[allow(clippy::too_many_arguments)]
+fn kda_products(
+    w: &Weights,
+    h: &Hparams,
+    ly: &RecLayer,
+    xq: Q8s,
+    xn: &[f32],
+    n: usize,
+    mixed: &mut [f32],
+    z: &mut [f32],
+    beta: &mut [f32],
+    alpha: &mut [f32],
+) -> Result<()> {
+    let s = h.ssm.as_ref().unwrap();
+    let (dm, ds, nv, d_inner) = (h.d_model as usize, s.ds as usize, s.n_value_heads as usize, s.d_inner as usize);
+    let (tq, tk, tv) =
+        (w.layer(ly.l, "attn_q.weight")?, w.layer(ly.l, "attn_k.weight")?, w.layer(ly.l, "attn_v.weight")?);
+    let (tf, tg) = (w.layer(ly.l, "ssm_f_a.weight")?, w.layer(ly.l, "ssm_g_a.weight")?);
+    // each matrix's product is token-major (row r of token t at t*rows + r), so q, k and v land in their own buffers
+    // and move into mixed by token
+    let (mut mq, mut mk, mut mv) = (
+        crate::scratch::buf::<f32>("rec.kdaq", n * d_inner),
+        crate::scratch::buf::<f32>("rec.kdak", n * d_inner),
+        crate::scratch::buf::<f32>("rec.kdadv", n * d_inner),
+    );
+    let mut fx = crate::scratch::buf::<f32>("rec.fx", n * d_inner);
+    let jobs = &mut [
+        (Mat::of(&tq), &mut mq[..]),
+        (Mat::of(&tk), &mut mk[..]),
+        (Mat::of(&tv), &mut mv[..]),
+        (Mat::of(&tf), &mut fx[..]),
+        (Mat::of(&tg), &mut z[..]),
+    ];
+    if n == 1 {
+        crate::moe::apply_group(jobs, xq);
+    } else {
+        crate::moe::apply_group_multi(jobs, xq, n);
+    }
+    for t in 0..n {
+        for part in 0..3 {
+            let src = match part {
+                0 => &mq[t * d_inner..(t + 1) * d_inner],
+                1 => &mk[t * d_inner..(t + 1) * d_inner],
+                _ => &mv[t * d_inner..(t + 1) * d_inner],
+            };
+            mixed[t * conv_width(h) + part * d_inner..][..d_inner].copy_from_slice(src);
+        }
+        for hh in 0..nv {
+            let b = kops::dot_f32(&ly.beta_w[hh * dm..(hh + 1) * dm], &xn[t * dm..(t + 1) * dm]);
+            beta[t * nv + hh] = crate::ops::sigmoid(b);
+        }
+        let (fr, ar) = (&fx[t * d_inner..][..d_inner], &mut alpha[t * d_inner..]);
+        for i in 0..d_inner {
+            ar[i] = (h.kda_gate_lb * crate::ops::sigmoid(ly.a[i / ds] * (fr[i] + ly.dt_bias[i]))).exp();
+        }
+    }
+    Ok(())
+}
+
 /// Item i = t * nv + h of the betas and decays for n tokens: head h's two f32 dots over token t's normed row (xn holds
 /// n rows). Each item makes the same calls on whichever thread runs it, so they can ride along in the products' sweep
 /// of the pool.
@@ -483,10 +602,12 @@ pub fn rec_token(
 
     // 1. q|k|v and z, and the betas and alphas (f32 dots, one head per item)
     let (mut mixed, mut z) = (buf("rec.mixed", cc), buf("rec.z", d_inner));
-    let (mut beta, mut alpha) = (buf("rec.beta", nv), buf("rec.alpha", nv));
+    let (mut beta, mut alpha) = (buf("rec.beta", nv), buf("rec.alpha", n_alpha(h, ly)));
     let (bp, dp) = (SyncPtr::new(&mut beta), SyncPtr::new(&mut alpha));
     if h.next {
         next_products(w, h, ly, xq, 1, &mut mixed, &mut z, &mut beta, &mut alpha)?;
+    } else if ly.kda {
+        kda_products(w, h, ly, xq, xn, 1, &mut mixed, &mut z, &mut beta, &mut alpha)?;
     } else {
         let (tq, tz) = (w.layer(ly.l, "attn_qkv.weight")?, w.layer(ly.l, "attn_gate.weight")?);
         crate::moe::apply_group_and(&mut [(Mat::of(&tq), &mut mixed[..]), (Mat::of(&tz), &mut z[..])], xq, nv, &|i| {
@@ -499,7 +620,7 @@ pub fn rec_token(
     // 5. ssm_out on the quantised heads (inside rec_core's sweep), added to the residual
     let (mut att, mut out) = (buf("rec.att", d_inner), buf("rec.out", dm));
     let mut attq = crate::scratch::q8("rec.attq", d_inner / QK);
-    let so = SsmOut { m: Mat::of(&w.layer(ly.l, "ssm_out.weight")?), attq: attq.view_mut(), y: &mut out };
+    let so = SsmOut { m: Mat::of(&w.layer(ly.l, out_w(ly))?), attq: attq.view_mut(), y: &mut out };
     let RecState { conv, ssm, log: lg } = st;
     if lg.active {
         // a revertible block is open (a speculative token in the two-machine pipeline's speculation, or a verify pass
@@ -582,11 +703,13 @@ pub fn rec_block(
     // the products and the betas and decays (one item per token and head) in one sweep of the pool
     let nv = s.n_value_heads as usize;
     let mut beta = crate::scratch::buf::<f32>("rec.beta", n * nv);
-    let mut alpha = crate::scratch::buf::<f32>("rec.alpha", n * nv);
+    let mut alpha = crate::scratch::buf::<f32>("rec.alpha", n * n_alpha(h, ly));
     let (bp, dp) = (SyncPtr::new(&mut beta), SyncPtr::new(&mut alpha));
     let bd = |i: usize| beta_alpha(ly, xn, dm, nv, bp, dp, i);
     if h.next {
         next_products(w, h, ly, xq, n, &mut mixed, &mut z, &mut beta, &mut alpha)?;
+    } else if ly.kda {
+        kda_products(w, h, ly, xq, xn, n, &mut mixed, &mut z, &mut beta, &mut alpha)?;
     } else {
         let (tq, tz) = (w.layer(ly.l, "attn_qkv.weight")?, w.layer(ly.l, "attn_gate.weight")?);
         let mut jobs = [(Mat::of(&tq), &mut mixed[..]), (Mat::of(&tz), &mut z[..])];
@@ -601,7 +724,7 @@ pub fn rec_block(
     rec_steps(h, ly, st, &mixed, &z, &beta, &alpha, &mut att, n, &mut prof);
     let nbi = d_inner / QK;
     let mut out = crate::scratch::buf::<f32>("rec.out", n * dm);
-    let tout = w.layer(ly.l, "ssm_out.weight")?;
+    let tout = w.layer(ly.l, out_w(ly))?;
     let mut jobs = [(Mat::of(&tout), &mut out[..])];
     if !crate::npu::apply(&mut jobs, &att, n) {
         let mut attq = crate::scratch::q8("rec.attq", n * nbi);
@@ -779,6 +902,8 @@ fn rec_core(
         }
     };
     // the u16 elements per state number: 1 (fp16), or 2 (qwen4exp's f32)
+    static GDN_CHUNK: std::sync::LazyLock<usize> =
+        std::sync::LazyLock::new(|| crate::switches::num("TORC_GDN_CHUNK").unwrap_or(0).min(64));
     let f32s = ly.hc || *REC_F32;
     let el = if f32s { 2 } else { 1 };
     assert!(!f32s || (ssm.as_ptr() as usize).is_multiple_of(4), "f32 DeltaNet state not 4-aligned");
@@ -811,7 +936,32 @@ fn rec_core(
             m.copy_from_slice(src);
         }
         let cv = unsafe { std::slice::from_raw_parts(cp.at(0), n * cc) };
-        for t in 0..n {
+        let mut t0 = 0;
+        if ly.kda && !f32s {
+            let chunk = *GDN_CHUNK;
+            while chunk >= 2 && t0 + chunk <= n {
+                kernels::gdn_chunk_kda(
+                    m,
+                    &cv[t0 * cc + kh * ds..],
+                    &cv[t0 * cc + kd + kh * ds..],
+                    &cv[t0 * cc + 2 * kd + vh * ds + r0..],
+                    &alpha[t0 * d_inner + vh * ds..],
+                    &beta[t0 * nv + vh..],
+                    unsafe { ap.slice(t0 * d_inner + vh * ds + r0, (chunk - 1) * d_inner + rows) },
+                    scale,
+                    chunk,
+                    ds,
+                    cc,
+                    cc,
+                    d_inner,
+                    d_inner,
+                    rows,
+                    nv,
+                );
+                t0 += chunk;
+            }
+        }
+        for t in t0..n {
             let row = &cv[t * cc..(t + 1) * cc];
             let (q, k) = (&row[kh * ds..(kh + 1) * ds], &row[kd + kh * ds..kd + (kh + 1) * ds]);
             let v = &row[2 * kd + vh * ds + r0..][..rows];
@@ -826,6 +976,19 @@ fn rec_core(
                     .flatten()
                     .map(|s| unsafe { std::slice::from_raw_parts(s.as_ptr() as *const f32, rows * ds) });
                 kernels::delta_rule_f32(s32, m32, q, k, v, alpha[t * nv + vh], beta[t * nv + vh], scale, o, ds);
+            } else if ly.kda {
+                // the decay is this head's channels of the token's per-channel vector
+                kernels::delta_rule_h_kda(
+                    m,
+                    q,
+                    k,
+                    v,
+                    &alpha[t * d_inner + vh * ds..][..ds],
+                    beta[t * nv + vh],
+                    scale,
+                    o,
+                    ds,
+                );
             } else {
                 gdn_head(m, q, k, v, alpha[t * nv + vh], beta[t * nv + vh], scale, o, ds);
             }
@@ -839,8 +1002,8 @@ fn rec_core(
             // touches its outputs now
             let o = unsafe { ap.slice(t * d_inner + vh * ds, ds) };
             let zz = &z[t * d_inner + vh * ds..t * d_inner + (vh + 1) * ds];
-            if ly.hc {
-                // qwen4exp: rms_norm, then * sigmoid(z)
+            if ly.hc || ly.kda {
+                // qwen4exp (and KDA): rms_norm, then * sigmoid(z)
                 crate::ops::rms_norm_inplace(o, &ly.norm_w[..ds], eps);
                 for (e, &zi) in o.iter_mut().zip(zz) {
                     *e *= crate::ops::sigmoid(zi);

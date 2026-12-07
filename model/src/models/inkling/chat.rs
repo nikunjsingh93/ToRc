@@ -119,12 +119,12 @@ pub fn prompt(c: &Chat, tok: &crate::tok::Tokenizer) -> String {
 
 /// The native template puts image and text parts in their own blocks.
 fn parts(out: &mut String, message: &Value, header: &str, text: &str) {
-    if crate::vision::enabled()
+    if crate::legacy_vision::enabled()
         && let Some(parts) = message["content"].as_array()
-        && parts.iter().any(crate::vision::is_image_part)
+        && parts.iter().any(crate::legacy_vision::is_image_part)
     {
         for part in parts {
-            if crate::vision::is_image_part(part) {
+            if crate::legacy_vision::is_image_part(part) {
                 out.push_str(&format!("{header}<|content_image|>{IMAGE}{END}"));
             } else if let Some(text) = part["text"].as_str() {
                 out.push_str(&format!("{header}{TEXT}{text}{END}"));

@@ -76,6 +76,34 @@ pub fn rope_row(cs: &mut [f32], sn: &mut [f32], pos: u32, n_rot: u32, base: f32)
     }
 }
 
+/// The RoPE table for a token whose position has four planes (temporal, height, width, spare): pair `i` of the n_rot/2
+/// pairs takes the plane its section names, so sections {11, 11, 10, 0} puts pairs 0..11 on plane 0, 11..22 on plane 1
+/// and 22..32 on plane 2. Every other expression is rope_row's, so four equal planes give the same bits, and a text run
+/// over this path and a text run over rope_row cannot differ.
+pub fn rope_row_sections(cs: &mut [f32], sn: &mut [f32], pos: [u32; 4], n_rot: u32, base: f32, sections: &[u32; 4]) {
+    // where each plane's pairs end: pair i is on the first plane whose edge is above i
+    let mut edge = [0u32; 4];
+    let mut acc = 0u32;
+    for (e, &s) in edge.iter_mut().zip(sections) {
+        acc += s;
+        *e = acc;
+    }
+    for i in 0..(n_rot / 2) as usize {
+        let p = if (i as u32) < edge[0] {
+            0
+        } else if (i as u32) < edge[1] {
+            1
+        } else if (i as u32) < edge[2] {
+            2
+        } else {
+            3
+        };
+        let theta = pos[p] as f32 * base.powf(-2.0 * i as f32 / n_rot as f32);
+        cs[i] = theta.cos();
+        sn[i] = theta.sin();
+    }
+}
+
 /// The order a top-K is taken in: value descending (by total_cmp), and equal values by the lower id. It is a total
 /// order on (id, value) pairs, so the first k form one set however they are found.
 pub fn by_rank(a: &(u32, f32), b: &(u32, f32)) -> std::cmp::Ordering {
@@ -156,6 +184,27 @@ pub fn argmax(l: &[f32]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Equal planes over the section path give rope_row's table bit for bit, and {11, 11, 10, 0} puts every pair on the
+    /// plane its section names: pairs 0..11 the first, 11..22 the second, 22..32 the third.
+    #[test]
+    fn a_sectioned_rope_agrees_with_plain_rope_when_the_planes_are_equal() {
+        let (n_rot, base) = (64u32, 1e7f32);
+        let (mut a, mut b, mut sa, mut sb) = (vec![0.0f32; 32], vec![0.0f32; 32], vec![0.0f32; 32], vec![0.0f32; 32]);
+        for pos in [0u32, 1, 7, 4096, 131072] {
+            rope_row(&mut a, &mut sa, pos, n_rot, base);
+            rope_row_sections(&mut b, &mut sb, [pos; 4], n_rot, base, &[11, 11, 10, 0]);
+            assert_eq!(a, b, "cos at position {pos}");
+            assert_eq!(sa, sb, "sin at position {pos}");
+        }
+        rope_row_sections(&mut b, &mut sb, [5, 9, 13, 0], n_rot, base, &[11, 11, 10, 0]);
+        let want = (0..11usize).map(|i| (i, 5u32)).chain((11..22).map(|i| (i, 9))).chain((22..32).map(|i| (i, 13)));
+        for (i, plane) in want {
+            let theta = plane as f32 * base.powf(-2.0 * i as f32 / n_rot as f32);
+            assert_eq!(b[i], theta.cos(), "pair {i} takes the wrong plane");
+            assert_eq!(sb[i], theta.sin(), "pair {i} takes the wrong plane");
+        }
+    }
 
     /// top_k against selecting from every pair and sorting: the same pairs in the same order, with k on both sides of
     /// the scan's limit, rows full of ties and signed zeros, short rows and a full vocabulary.

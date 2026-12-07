@@ -1,8 +1,8 @@
 @echo off
 title ToRc Qwen4-35B-A3B UD-Q4_K_M + vision (NPU + GPU)  -  http://127.0.0.1:8087/v1
-rem ToRc v0.1.9 with JoltDesk support
+rem ToRc v0.1.12 with JoltDesk support
 set "SERVER=%USERPROFILE%\Documents\Projects\ToRc\target\upstream-v019\target\release\torc-server.exe"
-set "MODEL=%USERPROFILE%\Documents\Models\Qwen4-35B-A3B\Qwen4-35B-A3B-UD-Q4_K_M.torc"
+set "MODEL=%USERPROFILE%\Documents\Models\Qwen4-35B-A3B\Qwen4-35B-A3B-UD-Q4_K_M-v0.1.12.torc"
 
 set "TORC_NPU=1"
 set "TORC_GPU_ATTN=1"

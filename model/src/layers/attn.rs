@@ -110,6 +110,9 @@ pub struct KvCache {
     pub ix_sc: Vec<f32>,
     /// the first position whose copy on the GPU (gpu.rs) may be stale: every write of keys and values lowers it
     pub gpu_lo: usize,
+    /// MLA layers (set by share_v_with_k): the cache's V rows are byte-identical to its K rows (the absorbed
+    /// latent + rope row is stored once per position), so V lives in the K buffers and reads go through them.
+    pub v_eq_k: bool,
 }
 
 impl KvCache {
@@ -232,6 +235,7 @@ impl KvCache {
     /// head (the two machines' caches may hold different contexts), their scales, then the whole indexer.
     pub fn put_bytes(&self, hd: usize, npos: usize, b: &mut Vec<u8>) {
         let (nh, cap) = (self.k_scale.len() / self.cap.max(1), self.cap);
+        let (v8, vh, vs) = (self.v_bytes(), self.v_h16(), self.v_scales());
         if self.fmt() == KvFmt::F32 {
             for x in [&self.k32, &self.v32] {
                 for h in 0..nh {
@@ -241,14 +245,14 @@ impl KvCache {
                 }
             }
         } else if self.k16.is_empty() {
-            for x in [&self.k, &self.v] {
+            for x in [&self.k, v8] {
                 for h in 0..nh {
                     b.extend(x[h * cap * hd..(h * cap + npos) * hd].iter().map(|&v| v as u8));
                 }
             }
         } else {
             // qwen4exp keeps K and V at 16 bits
-            for x in [&self.k16, &self.v16] {
+            for x in [&self.k16, vh] {
                 for h in 0..nh {
                     for v in &x[h * cap * hd..(h * cap + npos) * hd] {
                         b.extend(v.to_le_bytes());
@@ -256,7 +260,7 @@ impl KvCache {
                 }
             }
         }
-        for x in [&self.k_scale, &self.v_scale] {
+        for x in [&self.k_scale, vs] {
             for h in 0..nh {
                 for f in &x[h * cap..h * cap + npos] {
                     b.extend(f.to_le_bytes());
@@ -308,6 +312,13 @@ impl KvCache {
             }
         } else if self.k16.is_empty() {
             for x in [&mut self.k, &mut self.v] {
+                // an aliased MLA cache: the V section repeats the K section, consume it and write nothing
+                if x.is_empty() {
+                    for _ in 0..nh {
+                        need(npos * hd)?;
+                    }
+                    continue;
+                }
                 for h in 0..nh {
                     let r = need(npos * hd)?;
                     for (d, &v) in x[h * cap * hd..(h * cap + npos) * hd].iter_mut().zip(&r) {
@@ -317,6 +328,12 @@ impl KvCache {
             }
         } else {
             for x in [&mut self.k16, &mut self.v16] {
+                if x.is_empty() {
+                    for _ in 0..nh {
+                        need(npos * hd * 2)?;
+                    }
+                    continue;
+                }
                 for h in 0..nh {
                     let r = need(npos * hd * 2)?;
                     for (d, c) in x[h * cap * hd..(h * cap + npos) * hd].iter_mut().zip(r.chunks_exact(2)) {
@@ -326,6 +343,12 @@ impl KvCache {
             }
         }
         for x in [&mut self.k_scale, &mut self.v_scale] {
+            if x.is_empty() {
+                for _ in 0..nh {
+                    need(npos * 4)?;
+                }
+                continue;
+            }
             for h in 0..nh {
                 let r = need(npos * 4)?;
                 for (d, c) in x[h * cap..h * cap + npos].iter_mut().zip(r.chunks_exact(4)) {
@@ -400,7 +423,27 @@ impl KvCache {
             qsa: false,
             ix_sc: Vec::new(),
             gpu_lo: 0,
+            v_eq_k: false,
         }
+    }
+
+    /// MLA: free the duplicate V rows and route V reads to K. Writer sides must guard their V writes on v_eq_k.
+    pub fn share_v_with_k(&mut self) {
+        self.v_eq_k = true;
+        self.v = Vec::new();
+        self.v16 = Vec::new();
+        self.v_scale = Vec::new();
+    }
+
+    /// the value-side readers: the shared K buffers when V is aliased
+    pub fn v_bytes(&self) -> &[i8] {
+        if self.v_eq_k { &self.k } else { &self.v }
+    }
+    pub fn v_h16(&self) -> &[i16] {
+        if self.v_eq_k { &self.k16 } else { &self.v16 }
+    }
+    pub fn v_scales(&self) -> &[f32] {
+        if self.v_eq_k { &self.k_scale } else { &self.v_scale }
     }
 }
 
@@ -576,6 +619,9 @@ const INDEXER: usize = 6;
 const CORE1: usize = 7;
 const MTP_INDEXER: usize = 8;
 
+/// `pos4` gives the block's four position planes per token (m-rope, the vision input): one `[t, h, w, spare]` per row,
+/// as long as the block. `None` is one position per token, which is every text run and every rope without sections.
+#[allow(clippy::too_many_arguments)]
 pub fn attn_block(
     w: &Weights,
     h: &Hparams,
@@ -583,6 +629,7 @@ pub fn attn_block(
     eng: &AttnEngine,
     kv: &mut KvCache,
     pos0: u32,
+    pos4: Option<&[[u32; 4]]>,
     xn: &[f32],
     xq: Q8s,
     x: &mut [f32],
@@ -609,7 +656,7 @@ pub fn attn_block(
     }
     ATTN_NS[PROJ_IN].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     let mut att = crate::scratch::buf::<f32>("attn.att", n * qd);
-    attn_block_core(h, ly, eng, kv, pos0, &big, &mut kk, &vv, &mut att, n);
+    attn_block_core(h, ly, eng, kv, pos0, pos4, &big, &mut kk, &vv, &mut att, n);
     let nbq = qd / QK;
     let mut out = crate::scratch::buf::<f32>("attn.out", n * dm);
     let two = w.layer(ly.l, "attn_output.weight")?;
@@ -674,7 +721,7 @@ pub fn attn_fill_kv(
         let (mut cs, mut sn) = (vec![0.0f32; half], vec![0.0f32; half]);
         for t in c * 8..(c * 8 + 8).min(n) {
             let pos = pos0 + t as u32;
-            crate::vision::rope_slot(&mut cs, &mut sn, pos, h.n_rot, h.rope_base);
+            crate::ops::rope_row(&mut cs, &mut sn, pos, h.n_rot, h.rope_base);
             // SAFETY: token t's row of kk and its cache rows (position pos, every KV head) belong to this task alone
             unsafe {
                 let row = KvRow {
@@ -708,6 +755,7 @@ fn attn_block_core(
     eng: &AttnEngine,
     kv: &mut KvCache,
     pos0: u32,
+    pos4: Option<&[[u32; 4]]>,
     big: &[f32],
     kk: &mut [f32],
     vv: &[f32],
@@ -733,7 +781,12 @@ fn attn_block_core(
         let (mut cs, mut sn) = (vec![0.0f32; half], vec![0.0f32; half]);
         for t in c * 8..(c * 8 + 8).min(n) {
             let pos = pos0 + t as u32;
-            crate::vision::rope_slot(&mut cs, &mut sn, pos, h.n_rot, h.rope_base);
+            match pos4 {
+                None => crate::ops::rope_row(&mut cs, &mut sn, pos, h.n_rot, h.rope_base),
+                Some(p) => {
+                    crate::ops::rope_row_sections(&mut cs, &mut sn, p[t], h.n_rot, h.rope_base, &h.rope_sections)
+                }
+            }
             // SAFETY: token t's rows of q, gate and kk, and its cache rows (position pos, every KV head), are touched
             // by this task alone
             unsafe {
@@ -1027,21 +1080,41 @@ fn ix_select(v: &mut [u32], n: usize, k: usize, s: &[f32]) {
 
 /// The indexer's work for n tokens at pos0.. in a layer, before its attention: the raw and pooled keys and, past the
 /// budget, each token's pick of pools into kv.sel / kv.nv (setting kv.qsa). xn is the layer's input at bf16.
-pub fn qsa_prepare(w: &Weights, h: &Hparams, ly: &AttnLayer, kv: &mut KvCache, xn: &[f32], n: usize, pos0: u32) {
+pub fn qsa_prepare(
+    w: &Weights,
+    h: &Hparams,
+    ly: &AttnLayer,
+    kv: &mut KvCache,
+    xn: &[f32],
+    n: usize,
+    pos0: u32,
+    planes: Option<&[[u32; 4]]>,
+    shift: i64,
+) {
     let t = std::time::Instant::now();
-    qsa_prepare_in(w, h, ly, kv, xn, n, pos0);
+    qsa_prepare_in(w, h, ly, kv, xn, n, pos0, planes, shift);
     ATTN_NS[INDEXER].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// qsa_prepare for the MTP block, timed apart from the model's own indexer.
 pub fn qsa_prepare_mtp(w: &Weights, h: &Hparams, ly: &AttnLayer, kv: &mut KvCache, xn: &[f32], n: usize, pos0: u32) {
     let t = std::time::Instant::now();
-    qsa_prepare_in(w, h, ly, kv, xn, n, pos0);
+    qsa_prepare_in(w, h, ly, kv, xn, n, pos0, None, 0);
     ATTN_NS[MTP_INDEXER].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[allow(clippy::too_many_arguments)]
-fn qsa_prepare_in(w: &Weights, h: &Hparams, ly: &AttnLayer, kv: &mut KvCache, xn: &[f32], n: usize, pos0: u32) {
+fn qsa_prepare_in(
+    w: &Weights,
+    h: &Hparams,
+    ly: &AttnLayer,
+    kv: &mut KvCache,
+    xn: &[f32],
+    n: usize,
+    pos0: u32,
+    planes: Option<&[[u32; 4]]>,
+    shift: i64,
+) {
     kv.qsa = false;
     let Some(ix) = &ly.ix else { return };
     let (dm, dim, kp, nh) = (h.d_model as usize, ix.dim, ix.kpool, ix.heads);
@@ -1090,7 +1163,19 @@ fn qsa_prepare_in(w: &Weights, h: &Hparams, ly: &AttnLayer, kv: &mut KvCache, xn
             *v *= 1.0f32 / kp as f32;
         }
         crate::hc::norm_gg(&mut nrm, &acc, &ix.kn, eps);
-        crate::vision::rope_slot(&mut cs, &mut sn, (q * kp) as u32, h.n_rot, h.rope_base);
+        let pos = (q * kp) as u32;
+        if let Some(p) = planes {
+            crate::ops::rope_row_sections(
+                &mut cs,
+                &mut sn,
+                p.get(pos as usize).copied().unwrap_or([(pos as i64 + shift) as u32; 4]),
+                h.n_rot,
+                h.rope_base,
+                &h.rope_sections,
+            );
+        } else {
+            crate::ops::rope_row(&mut cs, &mut sn, pos, h.n_rot, h.rope_base);
+        }
         rope_neox(&mut nrm, n_rot, &cs, &sn);
         for i in 0..dim {
             kv.ix_pk[q * dim + i] = kernels::f16_to_f32(kops::fp32_to_fp16(nrm[i]));
@@ -1104,7 +1189,19 @@ fn qsa_prepare_in(w: &Weights, h: &Hparams, ly: &AttnLayer, kv: &mut KvCache, xn
     let mut qv = vec![0.0f32; n * nh * dim];
     crate::hc::bf16_mm(ix.q.get(w), nh * dim, dm, xn, &mut qv, n);
     for j in 0..n {
-        crate::vision::rope_slot(&mut cs, &mut sn, (p0 + j) as u32, h.n_rot, h.rope_base);
+        let pos = (p0 + j) as u32;
+        if let Some(p) = planes {
+            crate::ops::rope_row_sections(
+                &mut cs,
+                &mut sn,
+                p.get(pos as usize).copied().unwrap_or([(pos as i64 + shift) as u32; 4]),
+                h.n_rot,
+                h.rope_base,
+                &h.rope_sections,
+            );
+        } else {
+            crate::ops::rope_row(&mut cs, &mut sn, pos, h.n_rot, h.rope_base);
+        }
         for hh in 0..nh {
             let v = &mut qv[(j * nh + hh) * dim..(j * nh + hh + 1) * dim];
             nrm.copy_from_slice(v);
@@ -1205,6 +1302,7 @@ mod kv_bytes_tests {
             qsa: false,
             ix_sc: Vec::new(),
             gpu_lo: 0,
+            v_eq_k: false,
         }
     }
 
@@ -1234,6 +1332,24 @@ mod kv_bytes_tests {
             },
             at,
         )
+    }
+
+    /// MLA aliasing: once the V rows were written identically to K (mla.rs store writes the same row twice),
+    /// share_v_with_k keeps reads and the layer_states wire format unchanged.
+    #[test]
+    fn mla_shared_rows_keep_reads_and_wire() {
+        let mut c = cache(false, 1, 8, 4, 0);
+        c.v.copy_from_slice(&c.k);
+        c.v_scale.copy_from_slice(&c.k_scale);
+        let mut before = Vec::new();
+        c.put_bytes(4, 8, &mut before);
+        c.share_v_with_k();
+        assert!(c.v.is_empty() && c.v16.is_empty() && c.v_scale.is_empty());
+        assert!(c.v_bytes().iter().eq(c.k.iter()));
+        assert!(c.v_scales().iter().eq(c.k_scale.iter()));
+        let mut after = Vec::new();
+        c.put_bytes(4, 8, &mut after);
+        assert_eq!(before, after);
     }
 
     /// Saved from a cache of `cap` positions and loaded into one of `cap2` (a different context size).

@@ -9,25 +9,98 @@ pub fn text_of(m: &Value) -> String {
     content_text(&m["content"])
 }
 
-/// The text of a content value: a string, or the `text` of each part of an array, joined. While a vision tower is
-/// loaded, an image part stands in the text as the chat template's image marker (vision::MARKER); otherwise it is left
-/// out.
+/// The same, with a picture part written as the model's own marker for one. Only the families whose server can read a
+/// picture use this (models/qwen/serve.rs): for the others a picture part stays what it always was, a part with no text
+/// in it, and the prompt does not change.
+pub fn text_of_pics(m: &Value) -> String {
+    content_text_pics(&m["content"])
+}
+
+/// One `<|vision_start|>` marker as the Qwen templates write it, with the single pad between the two ends. The server
+/// expands that pad to the picture's own tokens once the tower has said how big its grid is (serve.rs).
+pub const VISION_MARK: &str = "<|vision_start|><|image_pad|><|vision_end|>";
+
+/// The text parts of a content value, joined; a picture part becomes the marker. A text part that holds the marker's
+/// own text is broken first (`Tokenizer::defuse` does it for every marker this family writes), so a page quoting
+/// `<|image_pad|>` cannot add a picture to the prompt that no request part carries.
+fn content_text_pics(c: &Value) -> String {
+    match c {
+        Value::String(t) => defuse_mark(t),
+        Value::Array(parts) => parts
+            .iter()
+            .map(|p| match p["text"].as_str() {
+                Some(t) => defuse_mark(t),
+                None if part_image(p).is_some() => VISION_MARK.to_string(),
+                None => String::new(),
+            })
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }
+}
+
+/// The three markers of a picture, as the templates write them: the ones a text part must not be allowed to say.
+const MARK_TEXT: [&str; 3] = ["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"];
+
+/// A text part with those markers broken by a word joiner, so it encodes as the text it is rather than as the token.
+fn defuse_mark(t: &str) -> String {
+    if !MARK_TEXT.iter().any(|m| t.contains(m)) {
+        return t.to_string();
+    }
+    crate::tok::break_all(t, MARK_TEXT.into_iter()).into_owned()
+}
+
+/// The text of a content value: a string, or the `text` of each part of an array, joined.
 pub fn content_text(c: &Value) -> String {
     match c {
         Value::String(t) => t.clone(),
-        Value::Array(parts) => {
-            let vision = crate::vision::enabled();
-            parts
-                .iter()
-                .filter_map(|p| match p["text"].as_str() {
-                    Some(t) => Some(t),
-                    None => (vision && crate::vision::is_image_part(p)).then_some(crate::vision::MARKER),
-                })
-                .collect::<Vec<_>>()
-                .join("")
-        }
+        Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join(""),
         _ => String::new(),
     }
+}
+
+/// Standard base64, padding optional. None for anything that isn't. The server reads pictures in requests and a
+/// browser's login key this way.
+pub fn b64(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in text.trim_end_matches('=').bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// The picture a content part carries, however it names it: `image_url.url` (OpenAI, usually a `data:` URL), a bare
+/// `image_url`, or `image` (Anthropic-style).
+fn part_image(p: &Value) -> Option<&str> {
+    p["image_url"]["url"]
+        .as_str()
+        .or_else(|| p["image_url"].as_str())
+        .or_else(|| p["image"].as_str())
+        .or_else(|| if p["type"].as_str() == Some("image") { p["data"].as_str() } else { None })
+}
+
+/// Every picture in the messages, in the order their content is read: the same order the markers above appear in.
+pub fn images_of(msgs: &[Value]) -> Vec<String> {
+    msgs.iter()
+        .flat_map(|m| match &m["content"] {
+            Value::Array(parts) => parts.iter().filter_map(part_image).map(str::to_string).collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+        .collect()
 }
 
 /// An assistant message's calls as name and arguments (OpenAI sends the arguments as JSON text; an object is taken
@@ -93,23 +166,15 @@ pub fn props<'a>(tools: &'a [Value], name: &str) -> Option<&'a Value> {
 /// A call's argument written as text: kept as text when its schema says string (or gives no type), otherwise parsed as
 /// JSON when it parses.
 pub fn value(props: Option<&Value>, key: &str, v: &str) -> Value {
-    if is_text(props, key) {
-        Value::String(v.into())
-    } else {
-        serde_json::from_str(v).unwrap_or(Value::String(v.into()))
-    }
-}
-
-/// Whether `value` keeps a call's argument as text: its schema says string (or gives no type).
-pub fn is_text(props: Option<&Value>, key: &str) -> bool {
     let schema = props.map(|ps| &ps[key]);
-    match schema.map(|sc| &sc["type"]) {
+    let text = match schema.map(|sc| &sc["type"]) {
         Some(Value::String(t)) => t == "string",
         Some(Value::Array(ts)) => ts.iter().any(|t| t == "string"),
         _ => {
             schema.is_none_or(|sc| !sc["properties"].is_object() && !sc["items"].is_object() && !sc["enum"].is_array())
         }
-    }
+    };
+    if text { Value::String(v.into()) } else { serde_json::from_str(v).unwrap_or(Value::String(v.into())) }
 }
 
 /// The chat and the tools every format's pinned prompt test writes, so the formats are tested on the same thing.
@@ -160,5 +225,54 @@ pub mod fixtures {
     /// Calls as name and arguments, for comparing.
     pub fn named(calls: &[crate::serve::Call]) -> Vec<(String, Value)> {
         calls.iter().map(|c| (c.name.clone(), Value::Object(c.args.clone()))).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{VISION_MARK, b64, images_of, text_of, text_of_pics};
+    use serde_json::json;
+
+    /// A picture part is the template's marker where a family reads pictures, and nothing at all where one does not;
+    /// the order of markers is the order of the parts, which is what pairs them with the request's pictures.
+    #[test]
+    fn a_picture_part_becomes_one_marker_in_order() {
+        let m = json!({"role": "user", "content": [
+            {"type": "text", "text": "before "},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+            {"type": "text", "text": "after"},
+            {"type": "image_url", "image_url": "BBB"},
+        ]});
+        assert_eq!(text_of(&m), "before after", "a family without a tower keeps the text as it always did");
+        assert_eq!(text_of_pics(&m), format!("before {VISION_MARK}after{VISION_MARK}"));
+        assert_eq!(images_of(&[m]), vec!["data:image/png;base64,AAA".to_string(), "BBB".to_string()]);
+    }
+
+    /// A plain string is not a picture, and a part that names neither `image_url` nor `image` is not one either.
+    #[test]
+    fn only_a_part_that_names_a_picture_counts_as_one() {
+        assert_eq!(images_of(&[json!({"content": "plain text"})]), Vec::<String>::new());
+        assert_eq!(images_of(&[json!({"content": [{"type": "image", "data": "AAA"}]})]), vec!["AAA".to_string()]);
+        assert_eq!(images_of(&[json!({"content": [{"type": "image", "source": "AAA"}]})]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn base64_reads_padded_and_unpadded() {
+        assert_eq!(b64("YQ"), Some(b"a".to_vec()), "unpadded");
+        assert_eq!(b64("YQ=="), Some(b"a".to_vec()));
+        assert_eq!(b64("YQ==YQ"), None, "padding only at the end");
+        assert_eq!(b64("YQ!="), None, "not base64");
+    }
+}
+
+/// Whether `value` keeps a call's argument as text: its schema says string (or gives no type).
+pub fn is_text(props: Option<&Value>, key: &str) -> bool {
+    let schema = props.map(|ps| &ps[key]);
+    match schema.map(|sc| &sc["type"]) {
+        Some(Value::String(t)) => t == "string",
+        Some(Value::Array(ts)) => ts.iter().any(|t| t == "string"),
+        _ => {
+            schema.is_none_or(|sc| !sc["properties"].is_object() && !sc["items"].is_object() && !sc["enum"].is_array())
+        }
     }
 }

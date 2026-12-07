@@ -10,6 +10,8 @@
 //     --wake        also the wake tool, which waits a minute for its timer
 //     --toolfunnel  also ToolFunnel: installed from npm, used, and uninstalled (needs the network)
 //     --gguf <file> also a GGUF converted in the app (into the folder's models) and loaded (needs its size free)
+//     --vision <picture.jpg>  also Vision: the model reloaded with its vision file (an mmproj beside it), the picture
+//                   attached and asked about, a text turn after it; screenshots of each step go to the run's folder
 const { spawn, execSync } = require('child_process');
 const fs = require('fs');
 const os = require('os');
@@ -394,6 +396,8 @@ fs.writeFileSync(path.join(root, 'data', 'settings.json'), JSON.stringify(settin
 
   // ---- ToolFunnel: installed into mcps, a server added through it, its tools listed, uninstalled
   if (args.includes('--toolfunnel')) await toolfunnel();
+  // ---- Vision: the vision file beside the model, a picture asked about
+  if (opt('vision')) await vision(opt('vision'));
 
   await page('unload()');
   await sleep(1000);
@@ -404,6 +408,50 @@ fs.writeFileSync(path.join(root, 'data', 'settings.json'), JSON.stringify(settin
   // ---- a GGUF converted in the app, then loaded
   if (opt('gguf')) await convert(opt('gguf'));
   finish(proc);
+
+  // a screenshot of the window, into the run's folder
+  async function shot(name) {
+    const n = ++id;
+    const got = new Promise((resolve) => waiting.set(n, resolve));
+    ws.send(JSON.stringify({ id: n, method: 'Page.captureScreenshot', params: { format: 'png' } }));
+    const j = await got;
+    if (j.result && j.result.data) {
+      fs.writeFileSync(path.join(root, `${name}.png`), Buffer.from(j.result.data, 'base64'));
+    }
+  }
+
+  async function vision(picture) {
+    // the Load sheet names the vision file it found beside the model, and the tick can be set
+    await page('openLoader()');
+    await sleep(800);
+    const hint = await page(
+      "[...document.querySelectorAll('.row .lb')].find((l) => l.textContent.startsWith('Vision'))?.textContent",
+    );
+    const found = /Reads pictures, with mmproj/i.test(hint || '');
+    check('the Load sheet finds the vision file beside the model', found, hint);
+    await page('setSettings({ vision: true })');
+    await shot('vision-1-load-sheet');
+    await page('closeSheet()');
+    await page('loadNow()');
+    for (let i = 0; i < 600 && !(await page('S.loaded')); i++) await sleep(500);
+    const status = await page("$('status').textContent");
+    check('the engine says it reads pictures', (await page('S.vision')) === true, status);
+    check('the Image button is on', (await page("$('btnImage').disabled")) === false);
+    await page(`attachImages([${JSON.stringify(picture)}])`);
+    const chip = await page("[...document.querySelectorAll('#files .badge.image')].map((b) => b.textContent).join()");
+    check('the picture is attached as a chip', chip === path.basename(picture), chip);
+    await shot('vision-2-attached');
+    let turn = await say('What newspaper is this, what date, and what is the main headline? One sentence.');
+    const read = !!turn && /new york times/i.test(turn.text) && /moon/i.test(turn.text);
+    check('the model reads the picture', read, turn && turn.text);
+    const kept = await page('S.chat.turns[S.chat.turns.length - 2].images.length');
+    check('the turn keeps its picture', !!turn && kept === 1, kept);
+    await shot('vision-3-answer');
+    turn = await say('What year was that? The year only.');
+    check('a text turn after the picture still knows it', !!turn && turn.text.includes('1969'), turn && turn.text);
+    await shot('vision-4-follow-up');
+    await page('setSettings({ vision: false })');
+  }
 
   async function convert(src) {
     const c = await page(`window.torc.ggufCheck(${JSON.stringify(src)})`);

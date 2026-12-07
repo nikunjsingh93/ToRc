@@ -243,11 +243,15 @@ fn send_pair_on(s: &mut TcpStream, v: [u32; 3]) -> std::io::Result<()> {
         b.extend(x.to_le_bytes());
     }
     s.write_all(&b)?;
-    let (_us, k) = (read_u32(s)?, read_u32(s)?);
+    let (us, k) = (read_u32(s)?, read_u32(s)?);
     let mut r = [0u8; 4];
     s.read_exact(&mut r)?;
     if k != 1 || f32::from_le_bytes(r) != 1.0 {
-        return Err(std::io::Error::other("the worker did not take the settings"));
+        // what came back instead, to tell a refusal from a stream out of step
+        return Err(std::io::Error::other(format!(
+            "the worker did not take the settings (its answer: {us} us, {k} values, then {:?})",
+            r
+        )));
     }
     Ok(())
 }
@@ -860,8 +864,8 @@ fn serve_on<M: Worker>(m: &mut M, l: TcpListener) -> Result<()> {
             if g(0) == SETOP {
                 // between requests, so no pool work is running while the settings change
                 let v = [g(1), g(2), g(3)];
-                set_pair(v, own);
                 eprintln!("two boxes (pipeline): settings from the main box: {}", show_pair(v));
+                set_pair(v, own);
                 let mut b = Vec::with_capacity(12);
                 b.extend(0u32.to_le_bytes());
                 b.extend(1u32.to_le_bytes());

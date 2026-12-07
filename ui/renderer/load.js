@@ -29,6 +29,7 @@ function openLoader() {
     await setSettings({ lastModel: picked });
     file.textContent = baseName(picked);
     noteFor(picked);
+    visionFor(picked);
   };
   const context = field('number', s.ctx, (v) => setSettings({ ctx: Math.max(1024, Math.round(v)) }), {
     min: 1024,
@@ -38,7 +39,33 @@ function openLoader() {
     min: 1024,
     step: 1024,
   });
-  const threadChoices = ['auto', 2, 4, 6, 8, 10, 12, 16].map((v) => [String(v), String(v)]);
+  // Vision: the vision file (an mmproj GGUF) beside the model reads pictures. The tick is greyed out when there is none
+  const visionTick = toggle(!!s.vision, (v) => setSettings({ vision: v }));
+  const vision = row(
+    'Vision',
+    'Reads pictures, with the vision file beside the model',
+    visionTick,
+    'Some models ship a second file, an mmproj GGUF, that turns a picture into something the model can read. Put ' +
+      'it in the same folder as the model and tick this, and the Image button attaches pictures (JPEG or PNG) to ' +
+      'a message. Pictures take memory and a few seconds each to read. One machine only, for now.',
+  );
+  // which vision file the chosen model has, said beside the tick; none (or two machines) greys it out
+  const visionFor = async (path) => {
+    const found = path ? (await window.torc.visionFile(path)).file : null;
+    const hint = vision[0].querySelector('.lb span');
+    const two = !!(S.settings.worker || '').trim();
+    const input = visionTick.querySelector('input');
+    input.disabled = !found || two;
+    visionTick.classList.toggle('off', input.disabled);
+    const text = two
+      ? 'One machine only for now: clear Second machine to use it'
+      : found
+        ? `Reads pictures, with ${baseName(found)}`
+        : 'No vision file (mmproj) beside this model';
+    if (hint) hint.textContent = text;
+  };
+  visionFor(s.lastModel);
+  const threadChoices = ['auto', 2, 4, 6, 8, 10, 12, 16, 20, 24, 28, 32].map((v) => [String(v), String(v)]);
   const threads = select(threadChoices, String(s.threads), (v) => setSettings({ threads: v }));
   body.append(
     group('Model', [
@@ -49,6 +76,7 @@ function openLoader() {
         'ToRc has its own model format. Choose a GGUF and ToRc converts it once, to a .torc file beside it (or in ' +
           'models, when ToRc runs from its own folder). Models keep their own licences.',
       ),
+      vision,
       row(
         'Context',
         'The most tokens a chat can hold',
@@ -61,7 +89,7 @@ function openLoader() {
         'Auto uses every core of the fastest kind',
         threads,
         'Auto is usually right. On a CPU with fast and slow cores it uses the fast ones. Set a number to hold ' +
-        'some cores back for other work.',
+        'some cores back for other work, or to try the slow cores as well (more than this machine has uses them all).',
       ),
     ]),
   );
@@ -114,7 +142,9 @@ function openLoader() {
     custom,
   );
 
-  const worker = field('text', s.worker, (v) => setSettings({ worker: v.trim() }), { placeholder: 'none' });
+  const worker = field('text', s.worker, (v) => setSettings({ worker: v.trim() }).then(syncTuneLabel), {
+    placeholder: 'none',
+  });
   const waitOn = row(
     'Wait for the first machine on',
     'The network the first machine reaches this one on',
@@ -154,7 +184,12 @@ function openLoader() {
       row(
         'This is the second machine',
         'Load waits here for the first machine to connect',
-        toggle(s.asWorker, (v) => setSettings({ asWorker: v }).then(() => showWaitOn(v))),
+        toggle(s.asWorker, (v) =>
+          setSettings({ asWorker: v }).then(() => {
+            showWaitOn(v);
+            syncTuneLabel();
+          }),
+        ),
         'Tick this on the machine that helps, not the one you chat on. Load then holds the later layers of the ' +
           'model and waits; the status line shows the address to type into the first machine’s Second machine ' +
           'box. Both machines need the same model file, and the same context or more here. Chat on the first one.',
@@ -170,7 +205,8 @@ function openLoader() {
   showWaitOn(!!s.asWorker);
 
   const acts = el('div', 'row-actions');
-  const tune = el('button', 'btn', 'Auto-tune');
+  const tune = el('button', 'btn', tuneLabel());
+  tune.id = 'autotune';
   tune.onclick = () => openJob('tune');
   const advanced = el('button', 'btn', 'Advanced…');
   advanced.onclick = () => openAdvanced();
@@ -228,7 +264,9 @@ async function loadNow() {
   if (!S.settings.lastModel) return toast('Choose a model file first');
   closeSheet();
   const was = S.loaded;
+  const wasVision = S.vision;
   S.loaded = null;
+  S.vision = false;
   setStatus('Loading the model', true);
   renderPane();
   const asked = JSON.parse(JSON.stringify(S.settings));
@@ -250,12 +288,17 @@ async function loadNow() {
     setStatus(`Second machine: waiting for the first one. Its Second machine box: ${where}`, false);
   } else if (r.ok) {
     S.loadedCtx = S.settings.ctx;
+    // the engine says whether it reads pictures (the Vision tick, and a vision file it could read)
+    S.vision = !!r.vision;
     S.modelArch = await window.torc.modelArch(S.settings.lastModel);
     S.loaded = r.name;
     setStatus('Idle', false);
   } else {
     // refused before anything was stopped: the model that was loaded still is
-    if (r.kept) S.loaded = was;
+    if (r.kept) {
+      S.loaded = was;
+      S.vision = wasVision;
+    }
     setStatus(`The model did not load: ${r.error}`, false);
     toast(r.error);
   }
@@ -296,6 +339,35 @@ async function openConvert(src) {
   body.append(acts);
 }
 
+// Whether Auto-tune runs on two machines (this one, with a second machine named, and not the second machine itself),
+// and whether it tunes the second machine's half too (TORC_PIPE_TUNED, TWO-BOX.md "Tuning the pair").
+function twoMachines() {
+  return !!(S.settings.worker || '').trim() && !S.settings.asWorker;
+}
+function pairTuned() {
+  return (S.settings.env || {}).TORC_PIPE_TUNED === '1';
+}
+
+// Auto-tune's button says when it will run with the second machine, so that is clear before it starts.
+function tuneLabel() {
+  return twoMachines() ? 'Auto-tune two machines' : 'Auto-tune';
+}
+function syncTuneLabel() {
+  const b = document.getElementById('autotune');
+  if (b) b.textContent = tuneLabel();
+}
+
+// The tuner's words when it could not reach the second machine (pipe.rs), and what to do about it. A refusal is not
+// a machine that isn't waiting: it runs another model file or another ToRc version (the two must match).
+const NO_WORKER = /cannot reach|no answer from the worker/;
+const NO_WORKER_HELP =
+  'The second machine is not waiting. On it, tick "This is the second machine", load the same model, then run ' +
+  'Auto-tune again here.';
+const REFUSED = /refused this model/;
+const REFUSED_HELP =
+  'The second machine is waiting with another model file or another version of ToRc. Give both machines the same ' +
+  'version and the same model, then run Auto-tune again here.';
+
 // The tuner, the benchmark or a conversion, with what it prints shown as it runs.
 async function openJob(kind, args) {
   const tuning = kind === 'tune';
@@ -306,9 +378,16 @@ async function openJob(kind, args) {
   if (kind === 'bench' && !S.loaded) return toast('Load a model first');
 
   const leads = {
-    tune:
-      'Measures this machine with this model and keeps the fastest settings. It takes a few minutes. ' +
-      'Leave the machine alone while it runs.',
+    tune: !twoMachines()
+      ? 'Measures this machine with this model and keeps the fastest settings. It takes from about ten minutes to ' +
+        'most of an hour. Leave the machine alone while it runs.'
+      : pairTuned()
+        ? 'Measures both machines together with this model and keeps the fastest settings for the pair: the ' +
+          'second machine runs every candidate too. The second machine must be waiting. It takes from about ten ' +
+          'minutes to most of an hour. Leave both machines alone while it runs.'
+        : 'Measures this machine with the second machine running its half on its own settings, and keeps the ' +
+          'fastest settings for this machine. The second machine must be waiting. It takes from about ten minutes ' +
+          'to most of an hour. Leave both machines alone while it runs.',
     bench:
       'Sends the standard prompts to the loaded model and writes the speeds to a CSV. ' +
       'Leave the machine alone while it runs.',
@@ -332,6 +411,7 @@ async function openJob(kind, args) {
   if (tuning) {
     // the tuner needs the model to itself, so the engine is stopped for it
     S.loaded = null;
+    S.vision = false;
     renderPane();
   }
   // nothing else may load, chat or start another job until it ends, and its sheet stays open for its Stop
@@ -346,6 +426,10 @@ async function openJob(kind, args) {
   S.onJobLine = null;
   stop.remove();
   log.textContent += r.ok ? `${NL}Done.` : `${NL}${r.error || `Stopped (exit ${r.code}).`}`;
+  if (tuning && !r.ok && twoMachines()) {
+    if (REFUSED.test(log.textContent)) log.textContent += `${NL}${REFUSED_HELP}`;
+    else if (NO_WORKER.test(log.textContent)) log.textContent += `${NL}${NO_WORKER_HELP}`;
+  }
   log.scrollTop = log.scrollHeight;
   setStatus('Idle', false);
   if (tuning && r.ok) for (const k of toAsk()) body.insertBefore(consent(k), acts);

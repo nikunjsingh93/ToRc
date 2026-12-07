@@ -294,51 +294,6 @@ fn avail_phys() -> Option<u64> {
     None
 }
 
-/// Some qwen4exp files (Unsloth's) store matrices that read the same input as one: attn_qkv_gate (qkv's rows, then
-/// the gate's), ssm_beta_alpha, and hc_attn_down_inject / hc_ffn_down_inject (the mixer's down rows, then its hc inject
-/// rows). The directory gets an entry for each part in their place, over the same bytes: every type's rows stand alone,
-/// so nothing is converted.
-fn split_merged(file: &mut File) -> Result<()> {
-    let m = format::meta::Meta::parse(&file.metadata)?;
-    if m.str("general.architecture") != Some("qwen4exp") {
-        return Ok(());
-    }
-    let n = |k: &str| m.arch_u32(k).map_or(0, u64::from);
-    let value_rows = n("ssm.state_size") * n("ssm.time_step_rank");
-    let hc = n("hyper_connection.count");
-    // the merged name's end, the two parts' ends, and the second part's rows (0: half of them)
-    let table = [
-        ("attn_qkv_gate.weight", "attn_qkv.weight", "attn_gate.weight", Some(value_rows)),
-        ("ssm_beta_alpha.weight", "ssm_beta.weight", "ssm_alpha.weight", None),
-        ("hc_attn_down_inject.weight", "hc_attn_down.weight", "hc_attn_inject.weight", Some(hc)),
-        ("hc_ffn_down_inject.weight", "hc_ffn_down.weight", "hc_ffn_inject.weight", Some(hc)),
-    ];
-    for i in 0..file.tensors.len() {
-        let t = file.tensors[i].clone();
-        let Some((merged, a, b, second)) = table.iter().find(|x| t.name.ends_with(x.0)) else { continue };
-        let rows = t.dims[1];
-        let second = second.unwrap_or(rows / 2);
-        if t.n_dims != 2 || second == 0 || second >= rows || !t.bytes.is_multiple_of(rows) {
-            return err(format!("tensor {}: can't be split into its two parts", t.name));
-        }
-        let (stem, rb, first) = (&t.name[..t.name.len() - merged.len()], t.bytes / rows, rows - second);
-        if !(first * rb).is_multiple_of(64) {
-            return err(format!("tensor {}: its second part isn't aligned", t.name));
-        }
-        let part = |name: &str, from: u64, count: u64| {
-            let mut p = t.clone();
-            p.name = format!("{stem}{name}");
-            p.dims[1] = count;
-            p.offset = t.offset + from * rb;
-            p.bytes = count * rb;
-            p
-        };
-        file.tensors[i] = part(a, 0, first);
-        file.tensors.push(part(b, first, second));
-    }
-    Ok(())
-}
-
 /// TORC_OWN=1: the resident tensors that every token reads are copied into the process's own memory at load. Read
 /// through the mapping, they are file pages, which are the first pages Windows takes back when memory is tight (with a
 /// big expert cache), and decoding then re-reads them from the disk every token. Tables used one row per token (the
@@ -414,8 +369,7 @@ impl Weights {
     /// `cache`: false means never use an expert cache, whatever TORC_CACHE_MB says (for the MTP draft file, which is
     /// small and mapped whole, and must not get a cache of its own from the main model's TORC_CACHE_MB).
     pub fn load_with(path: &str, cache: bool) -> Result<Weights> {
-        let mut file = File::open(path)?;
-        split_merged(&mut file)?;
+        let file = File::open(path)?;
         // a weight of a type ToRc has no kernel for stops the load here, named, rather than panicking in the first
         // reply that reaches it (a file holding Q8_K weights, say: the format can carry it, the engine cannot read it)
         if let Some((name, ty)) = unsupported_weight(&file) {

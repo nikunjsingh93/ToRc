@@ -14,6 +14,10 @@
 //! Inside one block of a prompt there is nothing further to count: a block is one pass over the model's layers, and a
 //! long one can take minutes. So the layers of that pass are counted too, and the page shows them as what they are -
 //! progress inside a block, never a speed worked out from it.
+//!
+//! A request carrying a picture spends its first seconds in the vision tower (vision/), before any prompt token
+//! exists: through that phase the prompt counters are legitimately zero, so the tower reports its own phase beside
+//! them, with the grid the picture will cost the prompt and the blocks of its own forward pass.
 
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -72,6 +76,96 @@ static LAST_READ_NS: AtomicU64 = AtomicU64::new(0);
 // it says how far a block still has to go, which a token count cannot, and it is not a rate and never becomes one.
 static READ_LAYER: AtomicUsize = AtomicUsize::new(0);
 static READ_LAYERS: AtomicUsize = AtomicUsize::new(0);
+
+// A picture going through the vision tower. Nothing in the prompt counters moves while it runs: the tokens the
+// picture will become are not in the prompt yet, so a page that only knows those counters shows a request that has
+// been busy for five seconds and has read none of them. The tower is a pass over its own blocks, so it reports the
+// same shape of progress - which picture of how many, the patch rows it is running over, the language-model tokens
+// the picture will cost, and how far through its blocks it has got. All zero when no picture is being read, which is
+// how a page tells "no picture" from "at the tower's first block".
+static VIS_PICS: AtomicUsize = AtomicUsize::new(0);
+static VIS_AT: AtomicUsize = AtomicUsize::new(0);
+static VIS_PATCHES: AtomicUsize = AtomicUsize::new(0);
+static VIS_TOKENS: AtomicUsize = AtomicUsize::new(0);
+static VIS_LAYER: AtomicUsize = AtomicUsize::new(0);
+static VIS_LAYERS: AtomicUsize = AtomicUsize::new(0);
+// when this picture's turn at the tower started. A picture costs seconds and the pass inside it is measured in blocks
+// of its own, so a reader watching a stalled page wants the one number that says how long this has been going.
+static VIS_NS: AtomicU64 = AtomicU64::new(0);
+
+/// A picture is entering the tower: this one of that many. Called before the bytes are decoded, because decoding a
+/// large JPEG and resizing it to the tower's grid is part of what a person waiting for an answer is waiting for.
+pub fn vision_picture(at: usize, of: usize) {
+    VIS_AT.store(at, Ordering::Relaxed);
+    VIS_PICS.store(of, Ordering::Relaxed);
+    // a second picture in one request starts its own span, and its size is not known until the fit is: the patch and
+    // token counts go back to zero rather than keeping the previous picture's, which is the same rule the prompt
+    // counters follow when a new prompt starts
+    VIS_PATCHES.store(0, Ordering::Relaxed);
+    VIS_TOKENS.store(0, Ordering::Relaxed);
+    VIS_LAYER.store(0, Ordering::Relaxed);
+    VIS_LAYERS.store(0, Ordering::Relaxed);
+    VIS_NS.store(nanos(), Ordering::Relaxed);
+}
+
+/// The tower's pass over this picture is starting: `patches` patch rows, `layers` of its blocks and merger products,
+/// out of which `tokens` language-model tokens will come. Called where those numbers are known, which is inside the
+/// encoder after the picture's grid is fixed, not estimated from the file.
+pub fn vision_begin(patches: usize, tokens: usize, layers: usize) {
+    VIS_PATCHES.store(patches, Ordering::Relaxed);
+    VIS_TOKENS.store(tokens, Ordering::Relaxed);
+    VIS_LAYER.store(0, Ordering::Relaxed);
+    VIS_LAYERS.store(layers, Ordering::Relaxed);
+    if VIS_NS.load(Ordering::Relaxed) == 0 {
+        VIS_NS.store(nanos(), Ordering::Relaxed);
+    }
+}
+
+/// One more of the tower's blocks is done. One relaxed store per block of a pass that takes seconds, and nothing in
+/// the pass reads it back, which is what lets it be relaxed at all.
+pub fn vision_layer() {
+    VIS_LAYER.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The picture is encoded, or the request is done with pictures. Everything goes back to zero, which is also how a
+/// monitor that watches for a counter dropping learns that the phase ended.
+pub fn vision_end() {
+    for a in [&VIS_PICS, &VIS_AT, &VIS_PATCHES, &VIS_TOKENS, &VIS_LAYER, &VIS_LAYERS] {
+        a.store(0, Ordering::Relaxed);
+    }
+    VIS_NS.store(0, Ordering::Relaxed);
+}
+
+/// How far through the tower this picture is: `(blocks done, blocks in the pass)`, `(0, 0)` when no picture is being
+/// read, so a page can tell "no picture" from "at the first block".
+pub fn vision_progress() -> (usize, usize) {
+    let total = VIS_LAYERS.load(Ordering::Relaxed);
+    if total == 0 {
+        return (0, 0);
+    }
+    (VIS_LAYER.load(Ordering::Relaxed).min(total), total)
+}
+
+/// The picture at the tower: `(this one, how many the request carries, patch rows, tokens it will cost)`. Zeros where
+/// the phase has not reached the point that number is known: a picture whose bytes are still being decoded has no grid
+/// yet, and saying so with a zero is what keeps the page from printing a size it did not measure.
+pub fn vision_phase() -> (usize, usize, usize, usize) {
+    (
+        VIS_AT.load(Ordering::Relaxed),
+        VIS_PICS.load(Ordering::Relaxed),
+        VIS_PATCHES.load(Ordering::Relaxed),
+        VIS_TOKENS.load(Ordering::Relaxed),
+    )
+}
+
+/// The seconds this picture has been at the tower, or `None` between pictures.
+pub fn vision_seconds() -> Option<f64> {
+    let at = VIS_NS.load(Ordering::Relaxed);
+    if at == 0 {
+        return None;
+    }
+    Some((nanos().saturating_sub(at)) as f64 / 1e9)
+}
 
 /// A prompt of `total` tokens has started being read. Call it from the point where the tokens are known, which is
 /// where a format's own progress reporting starts.
@@ -748,6 +842,50 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_names_its_grid_and_counts_its_blocks() {
+        let _turn = COUNTERS.lock().unwrap();
+        // between pictures there is nothing to show, and a page shown a zero-sized grid would print a picture it has
+        // not been given
+        vision_end();
+        assert_eq!(vision_progress(), (0, 0), "no tower pass is running");
+        assert_eq!(vision_phase(), (0, 0, 0, 0), "no picture is at the tower");
+        assert_eq!(vision_seconds(), None, "and no span of a picture that never started");
+        // the request's picture count is worth showing while its bytes are still being decoded, and its size is not:
+        // the grid comes out of the fit, and a size named before that would be a size the server invented
+        vision_picture(2, 3);
+        assert_eq!(vision_phase(), (2, 3, 0, 0), "the second of three, no grid yet");
+        assert!(vision_seconds().is_some_and(|s| s < 1.0), "the span starts at the decode");
+        // the pass itself, at the grid a 640x512 picture costs on a patch-16 merge-2 tower: 1280 patch rows in, 320
+        // language-model tokens out, and 27 blocks plus the three products around them
+        vision_begin(1280, 320, 30);
+        for _ in 0..12 {
+            vision_layer();
+        }
+        assert_eq!(vision_progress(), (12, 30), "how far through the tower the pass has got");
+        assert_eq!(vision_phase(), (2, 3, 1280, 320), "the grid, which is what the prompt will pay");
+        // a second picture in the same request starts its own count rather than carrying the first one's size along
+        vision_picture(3, 3);
+        assert_eq!(vision_phase(), (3, 3, 0, 0), "a new picture, a new grid, no blocks counted yet");
+        vision_end();
+        assert_eq!(vision_progress(), (0, 0), "nothing left standing once the picture is encoded");
+        assert_eq!(vision_seconds(), None, "and no span outliving the picture it belongs to");
+    }
+
+    #[test]
+    fn a_picture_that_fails_leaves_nothing_on_the_page() {
+        let _turn = COUNTERS.lock().unwrap();
+        // a request whose picture cannot be decoded, or whose tower pass fails, gets its 400 and is done: the page
+        // must not keep showing a picture part-way through a tower that stopped. the engine calls `vision_end` on
+        // that error path, which is exactly this shape: a picture named, no grid or blocks after it
+        vision_end();
+        vision_picture(1, 1);
+        vision_end();
+        assert_eq!(vision_phase(), (0, 0, 0, 0), "the picture is gone, not paused");
+        assert_eq!(vision_progress(), (0, 0), "and no half-finished tower pass is standing");
+        assert_eq!(vision_seconds(), None, "no seconds of a request that already answered");
+    }
+
+    #[test]
     fn the_prompt_counters_move_and_then_clear() {
         let _turn = COUNTERS.lock().unwrap();
         // the baseline is a state between two prompts, whatever test ran before this one
@@ -978,6 +1116,13 @@ mod tests {
             "client_name",
             "model_name",
             "prompt_total",
+            "vision_pictures",
+            "vision_current",
+            "vision_patches",
+            "vision_tokens",
+            "vision_layer",
+            "vision_layers",
+            "vision_seconds",
         ] {
             assert!(PAGE_LF.contains(field), "the page reads {field}, which status_json answers");
         }
@@ -1050,10 +1195,16 @@ mod tests {
             "the line at 0 is dashed, in the series colour, under any measured rate"
         );
         assert!(
-            // the graphs' clock runs only while the server is busy, so a finished reply stays drawn until the next one
+            // the graphs' clock runs only while the server is busy, so a finished reply stays drawn until the next
+            // one, and the tower's seconds take no sample: a 0 there would draw a rate that fell to nothing where
+            // the truth is a rate that was never measurable
             PAGE_LF.contains("if (lastPoll !== null && (busy || wasBusy)) V += t - lastPoll;")
-                && PAGE_LF.contains("if (running || was) { push("),
+                && PAGE_LF.contains("if ((running && !vision) || was) { push("),
             "idle time is left out of the graphs"
+        );
+        assert!(
+            PAGE_LF.contains("const vision = running && (live.vision_pictures || 0) > 0;"),
+            "a picture ahead of the prompt is a state of its own on the page, not a reply that reads nothing"
         );
         assert!(
             PAGE_LF.contains("const readRate = (r) => (r ? rate(r.prompt, r.prompt_seconds) : 0);")

@@ -18,11 +18,11 @@
 //! drafts, sampled or greedy.
 
 use super::sample::Sampling;
-use super::vision;
 use crate::api;
+use crate::chat::format::{b64, images_of};
 use crate::chat::json_calls;
 use crate::plan::{Plans, conf};
-use crate::serve::{Reply, Serve, defused, defused_tools};
+use crate::serve::{Reply, Serve, bad_request, defused, defused_tools};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::Write;
@@ -30,8 +30,6 @@ use std::io::Write;
 struct Engine {
     m: crate::Model,
     tok: crate::tok::Tokenizer,
-    mm: Option<(vision::Mmproj, u32)>,
-    images: Vec<Vec<u32>>,
     nv: usize,
     stops: Vec<u32>,
     /// the tokens the model's state has read, in order
@@ -59,11 +57,17 @@ struct Engine {
     /// slot 1). A new chat with the same system prompt starts there while the cache still holds it: `seen` starts with
     /// it, and its positions are only rewritten by a prompt read from zero, which takes a new mark
     sysmark: Option<(Vec<u32>, crate::Mark)>,
-    /// an earlier checkpoint in the current prompt (TORC_CACHE_TAIL tokens before its base ends, one machine only), so a
-    /// client that rewrites the last turns (a previous reply sent back without its reasoning) restarts there
+    /// Earlier prompt checkpoint for clients that rewrite the conversation tail.
     tailmark: Option<(Vec<u32>, crate::Mark)>,
     /// how many of the last prompt's tokens were not read again (usage: prompt_tokens_details.cached_tokens)
     kept: usize,
+    /// the vision tower, when TORC_MMPROJ names a projector file: it turns a request's picture into the rows that
+    /// stand where the prompt's `<|image_pad|>` tokens would otherwise be read
+    tower: Option<crate::vision::mmproj::Tower>,
+    /// `<|vision_start|>`, `<|image_pad|>`, `<|vision_end|>` as token ids, when this vocabulary has all three
+    marks: Option<[u32; 3]>,
+    /// the pictures of the request being served, decoded, in the order the prompt's markers appear in
+    pictures: Vec<Vec<u8>>,
     /// the tokens of the states saved on disk (markfile::index): system prompts, and chats that were left for another
     saved: Vec<Vec<u32>>,
     /// how many requests the current sequence has had (1 for a one-shot request; 2 or more for a chat past its first
@@ -82,6 +86,9 @@ struct Engine {
     /// the last reply's own timing: prompt tokens read and the seconds reading them, seconds to the first token going
     /// out, reply tokens and their seconds (the usage chunk's `timings`, as llama-server reports them, plus ttft_ms)
     timed: (usize, f64, f64, usize, f64),
+    /// the request in progress asked for one tool call at most (parallel_tool_calls false): the reply ends at the end
+    /// of its first call
+    one_call: bool,
 }
 
 /// A reply's MTP state: the next pass's first draft and its confidence, and the block's last hidden row; the tokens of
@@ -159,13 +166,6 @@ impl Engine {
     /// `from` on (the rows before it are filled already, see mtp_fill_to). Returns the last row, which mtp_start runs
     /// in full with the reply's first token, or None if the log does not cover those positions.
     fn mtp_fill(&mut self, ids: &[u32], start: usize, from: usize) -> format::Result<Option<Vec<f32>>> {
-        let text_ids;
-        let ids = if let Some((_, pad)) = &self.mm {
-            text_ids = ids.iter().map(|&id| vision::text_id(id, *pad)).collect::<Vec<_>>();
-            &text_ids[..]
-        } else {
-            ids
-        };
         let last = ids.len() - 1;
         let dm = self.m.hidden_width();
         let Some((s0, log)) = self.m.take_hidden_log() else { return Ok(None) };
@@ -184,13 +184,6 @@ impl Engine {
     /// saved at `to`. The file carries the block's cache, and a server that loads it drafts over those rows without
     /// having read them. Returns the row mtp_fill goes on from: `to`, or `start` if the log does not hold the rows.
     fn mtp_fill_to(&mut self, ids: &[u32], start: usize, to: usize) -> format::Result<usize> {
-        let text_ids;
-        let ids = if let Some((_, pad)) = &self.mm {
-            text_ids = ids.iter().map(|&id| vision::text_id(id, *pad)).collect::<Vec<_>>();
-            &text_ids[..]
-        } else {
-            ids
-        };
         Ok(if self.m.mtp_fill_logged(&ids[start + 1..=to], start as u32)? { to } else { start })
     }
 
@@ -403,15 +396,18 @@ impl Engine {
         }
     }
 
-    /// The prompt, in the chat format of the model loaded (Chat): each format is in its model's folder.
-    fn prompt(msgs: &[Value], tools: &[Value]) -> String {
+    /// The prompt, in the chat format of the model loaded (Chat): each format is in its model's folder. `think` is
+    /// whether the reply reasons: only Ling's prompt says so itself, in its system turn. `effort` is the reasoning
+    /// effort the request named, only read by the formats that put it in the prompt (Qwen4's).
+    fn prompt(msgs: &[Value], tools: &[Value], think: bool, effort: Option<&str>) -> String {
         match chat() {
             Chat::Qwen => super::chat::prompt(msgs, tools),
-            Chat::Qwen4 => super::chat4::prompt(msgs, tools, "high"),
+            Chat::Qwen4 => super::chat::prompt4(msgs, tools, think, effort),
             Chat::Glm => crate::models::glm::chat::prompt(msgs, tools),
             Chat::Ernie => crate::models::ernie::chat::prompt(msgs, tools),
             Chat::Kimi => crate::models::moonlight::chat::prompt(msgs, tools),
             Chat::Lfm2 => crate::models::lfm2::chat::prompt(msgs, tools),
+            Chat::Ling => crate::models::bailing::chat::prompt(msgs, tools, think),
         }
     }
 
@@ -436,12 +432,14 @@ impl Engine {
         emit: &mut dyn FnMut(bool, &str) -> bool,
         tools: &[Value],
         on_call: &mut dyn FnMut(crate::serve::CallPiece) -> bool,
-        progress: Option<&mut crate::serve::PromptProgress<'_>>,
+        mut progress: Option<&mut crate::serve::PromptProgress<'_>>,
     ) -> format::Result<(usize, usize, usize, &'static str, Vec<String>)> {
         self.touched = false;
-        let r = self.run_seq(base, opener, max, think, cap, extra, sp, emit, tools, on_call, progress);
+        let r = self.run_seq(base, opener, max, think, cap, extra, sp, emit, tools, on_call, progress.take());
+        // a client that left while its prompt was read is not an error of the model's: run_seq kept what was read
         if let Err(e) = &r
             && self.touched
+            && !crate::chat::serve::is_gone(e)
         {
             // an error can leave the two machines out of step (a request's replies unread, the worker gone, a pass half
             // done), so the worker gets a new connection and the next request starts its sequence from zero
@@ -464,7 +462,7 @@ impl Engine {
     fn save_leaving(&mut self) {
         const MIN: usize = 512;
         let Some((mt, mk)) = self.mark.take() else { return };
-        if mt.iter().any(|&t| vision::is_row(t))
+        if self.marks.is_some_and(|m| mt.contains(&m[1]))
             || mt.len() < MIN
             || self.saved.contains(&mt)
             || crate::markfile::keep() == 0
@@ -559,13 +557,12 @@ impl Engine {
     ) -> format::Result<(usize, usize, usize, &'static str, Vec<String>)> {
         // a SentencePiece model's BOS first (llama.cpp adds it the same way)
         let mut bt: Vec<u32> = self.tok.bos().into_iter().chain(self.tok.encode(base, true)?).collect();
-        if let Some((_, pad)) = &self.mm {
-            bt = vision::expand(&bt, *pad, &self.images)?;
-        }
+        // the base is what carries the prompt's picture markers, and expanding it keeps the prompt-cache marks and the
+        // segment lengths below pointing at the same tokens they always did
+        self.apply_images(&mut bt)?;
         let mut ids = bt.clone();
         ids.extend(self.tok.encode(opener, true)?);
         ids.extend_from_slice(extra);
-        vision::set_positions(&ids);
         let nd = self.tok.take_dropped();
         if nd > 0 {
             // a vocabulary-sliced model: the prompt is read without these characters, and the log says so rather than
@@ -610,7 +607,7 @@ impl Engine {
             });
         // TORC_CACHE_TRACE=1: each candidate's length and how much of this prompt it matches, and the source used (no
         // prompt text or token ids)
-        let cache_trace = (extra.is_empty() && crate::switches::on("TORC_CACHE_TRACE")).then(|| {
+        let cache_trace = (crate::switches::on("TORC_CACHE_TRACE")).then(|| {
             let matched = |old: &[u32]| old.iter().zip(&ids).take_while(|(a, b)| a == b).count();
             let snapshot = |old: &[u32]| (old.len(), matched(old));
             (
@@ -727,7 +724,7 @@ impl Engine {
         // TORC_CACHE_TAIL=n (one machine, off by default): also stop n tokens before the base ends and keep the state
         // there, for a next request that changes the last turns
         let tail = crate::switches::num::<usize>("TORC_CACHE_TAIL")
-            .filter(|&n| n > 0 && !self.m.piped() && extra.is_empty())
+            .filter(|&n| n > 0 && !self.m.piped())
             .and_then(|n| cut.checked_sub(n))
             .filter(|&p| p > sys && p > start && st.as_ref().is_none_or(|s| p > s.len()));
         let mut segs = vec![];
@@ -748,6 +745,8 @@ impl Engine {
         let ck_min = crate::switches::num::<usize>("TORC_CHECKPOINT_MIN").unwrap_or(512);
         // the last checkpoint both machines took: (position, state)
         let mut good: Option<(usize, crate::Mark)> = None;
+        // where the prompt's reading stopped when its client left (TORC_CANCEL_ON_CLOSE)
+        let mut gone_at = start;
         // the first prompt row whose MTP keys and values are still to fill
         let mut mtp_from = start;
         for (a, b) in segs {
@@ -781,44 +780,84 @@ impl Engine {
                     Some((b, n)) if total >= n => b,
                     _ => self.block,
                 };
+                // a block read up to p1, `rows` of it: the progress line and TORC_METRICS
+                let mut report_block = |p1: usize, rows: usize| {
+                    if connected
+                        && p1 > reported
+                        && let Some(report) = &mut progress
+                    {
+                        reported = p1;
+                        connected = report(ids.len(), start, p1, t0.elapsed().as_millis() as u64);
+                    }
+                    let (done, el) = (p1 - start, t0.elapsed().as_secs_f64());
+                    crate::status::read_done(done);
+                    let (now, avg) = (rows as f64 / tb.elapsed().as_secs_f64(), done as f64 / el);
+                    // a segment's last pass reads fewer rows than a block: it belongs to the progress line, but it is
+                    // not a block ended and must not become the point the after-the-first-block average starts from
+                    crate::status::read_rate(now, rows == bs);
+                    tb = std::time::Instant::now();
+                    put(
+                        mf,
+                        json!({"event": "progress", "reply": rn, "input_done": done, "input_tokens": total,
+                    "tokens_per_second": now, "tokens_per_second_avg": avg, "elapsed_seconds": el,
+                    "eta_seconds_estimate": (total - done) as f64 / avg}),
+                    );
+                };
                 let r = if let Some(e) = fail {
                     Err(e)
-                } else {
+                } else if self.m.piped() {
                     self.m.prefill_blocks_at(&ids[p..q], p as u32, bs, false, &mut |bi, _| {
                         let p1 = (p + (bi + 1) * bs).min(q);
-                        let (done, el) = (p1 - start, t0.elapsed().as_secs_f64());
-                        crate::status::read_done(done);
-                        if connected
-                            && p1 > reported
-                            && let Some(report) = &mut progress
-                        {
-                            reported = p1;
-                            connected = report(ids.len(), start, p1, t0.elapsed().as_millis() as u64);
-                        }
-                        let rows = p1 - (p + bi * bs);
-                        let (now, avg) = (rows as f64 / tb.elapsed().as_secs_f64(), done as f64 / el);
-                        // a segment's last pass reads fewer rows than a block: it belongs to the progress line, but
-                        // it is not a block ended and must not become the point the after-the-first-block average
-                        // starts from
-                        crate::status::read_rate(now, rows == bs);
-                        tb = std::time::Instant::now();
-                        put(
-                            mf,
-                            json!({"event": "progress", "reply": rn, "input_done": done, "input_tokens": total,
-                        "tokens_per_second": now, "tokens_per_second_avg": avg, "elapsed_seconds": el,
-                        "eta_seconds_estimate": (total - done) as f64 / avg}),
-                        );
+                        report_block(p1, p1 - (p + bi * bs))
                     })
+                } else {
+                    // one machine: the stretch goes a block at a time (the blocks prefill_blocks_at cuts, so the same
+                    // bits), with a look between blocks at whether the client is still there (TORC_CANCEL_ON_CLOSE). A
+                    // client that has gone costs at most the block in progress
+                    let (mut r, mut p0) = (Ok(()), p);
+                    while p0 < q {
+                        if crate::chat::serve::client_gone() {
+                            gone_at = p0;
+                            r = Err(crate::chat::serve::gone_error());
+                            break;
+                        }
+                        let q0 = (p0 + bs).min(q);
+                        r = self.m.prefill_blocks_at(&ids[p0..q0], p0 as u32, bs, false, &mut |_, _| {
+                            report_block(q0, q0 - p0)
+                        });
+                        if r.is_err() {
+                            break;
+                        }
+                        p0 = q0;
+                    }
+                    r
                 };
                 self.m.stream_pull = false;
                 if !connected {
-                    return Err(format::Error("client disconnected during prompt processing".into()));
+                    return Err(crate::chat::serve::gone_error());
                 }
                 match r {
                     // a chunk was read, so the tries count from zero again (a long prompt may meet several drops)
                     Ok(()) => {
                         p = q;
                         tries = 0;
+                    }
+                    // the client left while its prompt was read: the states hold the prompt up to gone_at, a block's
+                    // edge, and are kept as they are, so the same prompt sent again (an agent's retry) goes on from
+                    // there rather than from zero. Not an error to reset from (see run)
+                    Err(e) if crate::chat::serve::is_gone(&e) => {
+                        eprintln!(
+                            "torc-server: reply {rn}: the client closed the connection while the prompt was read; \
+                            stopped at token {gone_at} of {}",
+                            ids.len()
+                        );
+                        self.metric(json!({"event": "cancelled", "reply": rn, "at": gone_at}));
+                        // the MTP block's keys and values over what was read, as for a state about to be saved; if
+                        // that fails, the next request starts from zero instead
+                        let kept = !drafting || self.mtp_fill_to(&ids, start, gone_at).is_ok();
+                        let _ = self.m.take_hidden_log();
+                        self.seen = if kept { ids[..gone_at].to_vec() } else { Vec::new() };
+                        return Err(e);
                     }
                     Err(e) if good.is_some() && tries < 3 => {
                         tries += 1;
@@ -910,7 +949,7 @@ impl Engine {
         let (mut inside, mut nthink, mut trim) = (think, 0usize, false);
         // the calls the reply makes: the body of each <tool_call> .. </tool_call>, kept out of the text
         let (mut calls, mut call, mut in_tool) = (Vec::<String>::new(), Vec::<u8>::new(), false);
-        let streams = qwen_format() && crate::switches::on("TORC_QWEN_STREAM_CALLS");
+        let streams = matches!(chat(), Chat::Qwen | Chat::Qwen4) && crate::switches::on("TORC_QWEN_STREAM_CALLS");
         let (mut cs, mut ncalls) = (None::<super::chat::CallStream>, 0usize);
         // a model with no tool-call tokens writes its calls as text: they are found in what would be sent
         let mut text_calls = matches!(chat(), Chat::Ernie | Chat::Kimi).then(json_calls::TextCalls::default);
@@ -939,8 +978,14 @@ impl Engine {
             } else if Some(t) == self.tool_end && in_tool {
                 in_tool = false;
                 calls.push(String::from_utf8_lossy(&call).into_owned());
-                if cs.take().is_some_and(|s| s.started()) {
+                if cs.take().is_some_and(|v| v.started()) {
                     ncalls += 1;
+                }
+                if self.one_call {
+                    // one call was asked for and it is complete: end here as at a stop token (t not run), so the
+                    // reply does not spend tokens on calls that would be dropped
+                    reason = "stop";
+                    break;
                 }
             } else if in_tool {
                 call.extend(self.tok.decode(t));
@@ -1077,12 +1122,13 @@ impl Engine {
 }
 
 /// The chat format of the model loaded, each in its model's folder: Qwen's ChatML (qwen/chat.rs),
-/// ERNIE 4.5's (ernie4_5-moe), GLM-4.7's (deepseek2 with a glm4 tokenizer), LFM2's (lfm2moe) and Moonlight's (deepseek2
-/// with a kimi-k2 tokenizer). Set once by open, from the file's metadata.
+/// ERNIE 4.5's (ernie4_5-moe), GLM-4.7's (deepseek2 with a glm4 tokenizer), LFM2's (lfm2moe), Moonlight's (deepseek2
+/// with a kimi-k2 tokenizer) and Ling 3.0's (bailingmoe3, bailing/chat.rs). Set once by open, from the file's metadata.
 #[derive(Clone, Copy, PartialEq)]
 enum Chat {
     Qwen,
-    /// Qwen4 (tokenizer pre "qwen4"): qwen/chat4.rs
+    /// Qwen4-35B-A3B (qwen4exp): ChatML like Qwen's, but its first system block is always written and opens with
+    /// the reasoning-effort line the request picked
     Qwen4,
     Ernie,
     Glm,
@@ -1090,16 +1136,12 @@ enum Chat {
     /// off; the model writes its own <think> when it reasons)
     Lfm2,
     Kimi,
+    Ling,
 }
 static CHAT: std::sync::OnceLock<Chat> = std::sync::OnceLock::new();
 
 fn chat() -> Chat {
     CHAT.get().copied().unwrap_or(Chat::Qwen)
-}
-
-/// Whether the model is of the Qwen family's own formats, which share their tags and call XML.
-fn qwen_format() -> bool {
-    matches!(chat(), Chat::Qwen | Chat::Qwen4)
 }
 
 /// The markers this family's prompt format writes that its vocabularies keep as added tokens, not control tokens:
@@ -1123,14 +1165,114 @@ const MARKERS: &[&str] = &[
 
 impl Engine {
     /// The request's prompt, with what the user, the tools and the tool servers wrote made safe to put in it.
+    /// The prompt's picture markers to the picture's own tokens, and the picture's rows and rope planes to the model.
+    /// Each marker (start, one pad, end) becomes start, one pad per merged grid cell, end. The pads take the reference
+    /// implementation's four planes: `t` stays at the position the image starts, `h` and `w` are the cell's grid
+    /// coordinates from there, the fourth plane stays 0 (this model's rope sections give it no pairs). The position
+    /// after the picture is where the grid's longer side ends, `pos_0 + max(nx, ny)`, not one past the last pad, which
+    /// is what the reference implementation advances by, and what the text after a picture is trained to expect.
+    fn apply_images(&mut self, ids: &mut Vec<u32>) -> format::Result<()> {
+        // every prompt starts from no picture at all: the rows and planes of the last request's picture must not still
+        // be there for a text-only one, whose positions would otherwise pick them up again
+        self.m.set_vision(Vec::new(), Vec::new(), Vec::new()).map_err(|e| bad_request(e.0))?;
+        // and the status page starts from no picture: a tower pass that ended in an error would otherwise leave its
+        // block counts standing next to the next request's prompt
+        crate::status::vision_end();
+        let (Some([vs, pad, ve]), Some(tower)) = (self.marks, self.tower.as_ref()) else {
+            // a picture in a request this server cannot read, or markers from a vocabulary without them
+            return if self.pictures.is_empty() {
+                Ok(())
+            } else {
+                Err(bad_request(format!(
+                    "this request carries {} picture(s); this server has no vision tower \
+                     (start it with TORC_MMPROJ=<the projector file>)",
+                    self.pictures.len()
+                )))
+            };
+        };
+        let marked = ids.windows(3).filter(|w| *w == [vs, pad, ve]).count();
+        if marked == 0 {
+            return Ok(());
+        }
+        if marked != self.pictures.len() {
+            return Err(bad_request(format!(
+                "the prompt marks {marked} picture(s) and the request carries {}",
+                self.pictures.len()
+            )));
+        }
+        let mut rows: Vec<(u32, Vec<f32>)> = Vec::new();
+        // the deepstack planes, collected per projector rather than per picture: plane `k` is what the model adds
+        // after its layer `k`, whatever image the rows came from
+        let mut deep: Vec<Vec<(u32, Vec<f32>)>> = Vec::new();
+        let deep_on = crate::switches::get("TORC_VIT_DEEPSTACK").map(|v| v != "0").unwrap_or(true);
+        let mut planes = Vec::with_capacity(ids.len());
+        let mut out = Vec::with_capacity(ids.len() + 256);
+        let (mut pos, mut at, mut k) = (0u32, 0usize, 0usize);
+        while k < ids.len() {
+            if ids[k] == vs && ids.get(k + 1) == Some(&pad) && ids.get(k + 2) == Some(&ve) {
+                let pic = &self.pictures[at];
+                at += 1;
+                out.push(vs);
+                planes.push([pos; 4]);
+                pos += 1;
+                // the bytes are decoded and resized before the tower's own counters start, and that costs a
+                // noticeable second on a large picture: the page is told a picture is being read from here
+                crate::status::vision_picture(at, self.pictures.len());
+                let enc = match tower.picture(pic) {
+                    Ok(e) => e,
+                    // the tower's pass over this picture failed and the request with it: the page goes back to no
+                    // picture now, rather than holding a stalled tower next to a request that already got its 400
+                    Err(e) => {
+                        crate::status::vision_end();
+                        return Err(bad_request(e));
+                    }
+                };
+                let (nx, ny) = (enc.nx, enc.ny);
+                // `pos` is the m-rope position the picture starts at and `row` the prompt row its first
+                // `<|image_pad|>` sits on: one picture costs the prompt nx*ny rows and only max(nx, ny) positions, so
+                // from the second picture on the two have fallen apart, and the tower's rows go by `row`.
+                let (start, row) = (pos, out.len() as u32);
+                for i in 0..(nx * ny) {
+                    out.push(pad);
+                    planes.push([start, start + (i / nx) as u32, start + (i % nx) as u32, 0]);
+                }
+                rows.push((row, enc.emb));
+                // TORC_VIT_DEEPSTACK=0 keeps the planes out of the language model, so the same picture can be
+                // answered from the merger's rows alone: what the two answers differ by is what the projectors add
+                if deep_on {
+                    for (pi, plane) in enc.deep.into_iter().enumerate() {
+                        if deep.len() < pi + 1 {
+                            deep.resize(pi + 1, Vec::new());
+                        }
+                        deep[pi].push((row, plane));
+                    }
+                }
+                pos = start + nx.max(ny) as u32;
+                out.push(ve);
+                planes.push([pos; 4]);
+                pos += 1;
+                k += 3;
+            } else {
+                out.push(ids[k]);
+                planes.push([pos; 4]);
+                pos += 1;
+                k += 1;
+            }
+        }
+        crate::status::vision_end();
+        *ids = out;
+        self.m.set_vision(rows, deep, planes).map_err(|e| bad_request(e.0))?;
+        Ok(())
+    }
+
     fn prompt_of(&self, c: &api::Chat) -> String {
         let d: &dyn Fn(&str) -> std::borrow::Cow<str> = &|t| self.tok.defuse(t, MARKERS);
-        let (msgs, tools) = (defused(&c.msgs, d), defused_tools(&c.tools, d));
-        if chat() == Chat::Qwen4 {
-            let think = c.think.unwrap_or(self.think_default) && self.reasons;
-            return super::chat4::prompt(&msgs, &tools, super::chat4::effort(think, c.effort.as_deref()));
-        }
-        Engine::prompt(&msgs, &tools)
+        Engine::prompt(
+            &defused(&c.msgs, d),
+            &defused_tools(&c.tools, d),
+            c.think.unwrap_or(self.think_default) && self.reasons,
+            c.effort.as_deref(),
+        )
     }
 }
 
@@ -1139,12 +1281,37 @@ impl Serve for Engine {
         &self.name
     }
 
-    fn effort_levels(&self) -> &'static [&'static str] {
-        if self.reasons && qwen_format() { &api::EFFORT_LEVELS } else { &[] }
+    /// The prompt's length in tokens: what a request's usage reports, and what `/v1/messages/count_tokens`
+    /// answers. A picture counts as the grid the tower would give it (its own three marker tokens, plus one token
+    /// per merged block) rather than as the three markers alone, so the number a client is told matches the prompt
+    /// the request would cost. Decoding and resizing decide that grid, and both are cheap next to the tower pass
+    /// they stand in for.
+    fn count(&self, c: &api::Chat) -> usize {
+        let marks = self.prompt_of(c).matches(crate::chat::format::VISION_MARK).count();
+        let base = self.tok.encode(&self.prompt_of(c), true).map_or(0, |v| v.len());
+        if marks == 0 {
+            return base;
+        }
+        // a picture this server cannot read counts as its markers alone: the request would be refused, and a number is
+        // being asked for, not an error
+        let Some(tower) = self.tower.as_ref() else { return base };
+        let extra = match take_pictures(&c.msgs) {
+            Ok(pics) => pics
+                .iter()
+                .filter_map(|b| crate::vision::pixel::decode(b).ok())
+                .map(|img| {
+                    let (tw, th) = crate::vision::fit(&tower.hp, img.w, img.h);
+                    crate::vision::tokens_for(tower, tw, th)
+                })
+                .sum(),
+            // the pictures cannot be read: they would fail the request, and their markers are already in `base`
+            Err(_) => 0,
+        };
+        base + extra
     }
 
-    fn count(&self, c: &api::Chat) -> usize {
-        self.tok.encode(&self.prompt_of(c), true).map_or(0, |v| v.len())
+    fn effort_levels(&self) -> &'static [&'static str] {
+        if self.reasons && matches!(chat(), Chat::Qwen | Chat::Qwen4) { &api::EFFORT_LEVELS } else { &[] }
     }
 
     fn reply(&mut self, c: &api::Chat, emit: &mut dyn FnMut(bool, &str) -> bool) -> format::Result<Reply> {
@@ -1158,6 +1325,16 @@ impl Serve for Engine {
         on_call: &mut dyn FnMut(crate::serve::CallPiece) -> bool,
         progress: Option<&mut crate::serve::PromptProgress<'_>>,
     ) -> format::Result<Reply> {
+        // the request's pictures, in the order their markers appear in the prompt: content_text wrote one marker per
+        // picture part, and both walk the messages in the same order
+        self.pictures = take_pictures(&c.msgs).map_err(bad_request)?;
+        // Picture pads alone do not identify their pixels; never reuse a cached prompt for a new image.
+        if !self.pictures.is_empty() {
+            self.seen.clear();
+            self.mark = None;
+            self.sysmark = None;
+            self.tailmark = None;
+        }
         let seed = c.seed.unwrap_or_else(|| {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64)
         });
@@ -1167,13 +1344,21 @@ impl Serve for Engine {
         sp.penalties(c.presence_penalty, c.frequency_penalty);
         let text = self.prompt_of(c);
         let think = c.think.unwrap_or(self.think_default) && self.reasons;
+        // Qwen4: effort off is thinking off, however it was asked for
+        let think =
+            if chat() == Chat::Qwen4 { super::chat::effort4(think, c.effort.as_deref()) != "off" } else { think };
         // a reasoning model's turn is opened the way the template opens it: with the reasoning opened, or with it
         // passed empty; any other model's turn opens on its reply GLM-4.7 opens it with "<think>", or with "</think>"
         // when thinking is off (its template's enable_thinking)
-        let opener = if chat() == Chat::Qwen4 {
-            super::chat4::opener(think)
-        } else if chat() == Chat::Glm {
+        let opener = if chat() == Chat::Glm {
             if think { "<think>" } else { "</think>" }
+        } else if chat() == Chat::Qwen4 {
+            // the release opens the reply with "<think>", or "<think></think>" when effort is off
+            if think { "<think>" } else { "<think></think>" }
+        } else if chat() == Chat::Ling {
+            // Ling's template opens the reply with "\n<think>", or with "\n<think></think>" when thinking is off
+            // (the system turn then says "detailed thinking off")
+            if think { "\n<think>" } else { "\n<think></think>" }
         } else if !self.reasons || chat() == Chat::Lfm2 {
             ""
         } else if think {
@@ -1181,15 +1366,12 @@ impl Serve for Engine {
         } else {
             "<think>\n\n</think>\n\n"
         };
-        self.images.clear();
-        let images = vision::images_of(&c.msgs)?;
-        if !images.is_empty() {
-            let (projector, _) = self.mm.as_ref().ok_or_else(|| format::Error("Qwen vision is unavailable".into()))?;
-            for image in images {
-                self.images.push(vision::embed(projector, &image, vision::max_rows())?);
-            }
-        }
-        let cap = if think && qwen_format() && self.reason_end.is_some() { c.think_budget } else { None };
+        self.one_call = !c.parallel;
+        let cap = if think && matches!(chat(), Chat::Qwen | Chat::Qwen4) && self.reason_end.is_some() {
+            c.think_budget
+        } else {
+            None
+        };
         let (prompt, mut output, reasoning, mut finish, mut calls) =
             self.run(&text, opener, c.max, think, cap, &[], &mut sp, emit, &c.tools, on_call, progress)?;
         if finish == "think_cap" {
@@ -1197,7 +1379,6 @@ impl Serve for Engine {
                 (self.kept, self.replies, self.turns, self.timed);
             let mut extra = self.seen[prompt.min(self.seen.len())..].to_vec();
             extra.extend(self.tok.encode("\n</think>\n\n", true)?);
-            eprintln!("torc-server: Qwen reasoning closed after {reasoning} tokens");
             let (_, o2, _, f2, c2) = self.run(
                 &text,
                 opener,
@@ -1221,6 +1402,7 @@ impl Serve for Engine {
         let calls = match chat() {
             Chat::Qwen | Chat::Qwen4 => super::chat::read(&calls, &c.tools),
             Chat::Glm => crate::models::glm::chat::read(&calls, &c.tools),
+            Chat::Ling => crate::models::bailing::chat::read(&calls, &c.tools),
             Chat::Lfm2 => crate::models::lfm2::chat::read(&calls),
             Chat::Ernie | Chat::Kimi => json_calls::read(&calls),
         };
@@ -1241,6 +1423,10 @@ impl Serve for Engine {
         self.replies
     }
 
+    fn sees(&self) -> bool {
+        self.tower.is_some()
+    }
+
     fn idle(&mut self) {
         self.save_idle();
     }
@@ -1248,6 +1434,70 @@ impl Serve for Engine {
 
 /// Loads a Qwen-family file for torc-server: the worker pool is up already, `ctx` is the context length and `name`
 /// the name it is served under (the file's own when None).
+/// The tower TORC_MMPROJ names, and the three vision markers as single token ids. A named file that cannot be read is
+/// a line in the log and no tower: the server still answers text, and a picture comes back as the refusal below
+/// rather than a failed start.
+fn vision_and_marks(
+    tok: &crate::tok::Tokenizer,
+    n_deepstack: usize,
+) -> (Option<crate::vision::mmproj::Tower>, Option<[u32; 3]>) {
+    let marks = ["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
+        .iter()
+        .map(|s| tok.find(s))
+        .collect::<Option<Vec<u32>>>()
+        .filter(|v| v.len() == 3)
+        .map(|v| [v[0], v[1], v[2]]);
+    let Some(p) = crate::switches::get("TORC_MMPROJ").filter(|p| !p.is_empty()) else {
+        return (None, marks);
+    };
+    match crate::vision::mmproj::Mmproj::load(&p) {
+        Ok(mp) => {
+            let hp = &mp.tower.hp;
+            // a tower that projects from three blocks only serves a model with three layers that take one. Pairing
+            // them wrongly would answer from the picture's first plane alone: plausible output, wrong model.
+            if hp.deepstack.len() != n_deepstack {
+                eprintln!(
+                    "torc-server: TORC_MMPROJ={p} does not go with this model: the tower projects from {} block(s), \
+                     the model has {} layer(s) that take one",
+                    hp.deepstack.len(),
+                    n_deepstack
+                );
+                return (None, marks);
+            }
+            let deep = if hp.deepstack.is_empty() {
+                String::new()
+            } else {
+                let blocks: Vec<String> = hp.deepstack.iter().map(|b| b.to_string()).collect();
+                format!(", deepstack at block(s) {}", blocks.join(", "))
+            };
+            eprintln!(
+                "torc-server: vision tower {} ({} layers, {} features, patch {}, merge {}{deep})",
+                mp.info.path, hp.n_layer, hp.n_embd, hp.patch, hp.merge
+            );
+            (Some(mp.tower), marks)
+        }
+        Err(e) => {
+            eprintln!("torc-server: TORC_MMPROJ={p} could not be read: {e}");
+            (None, marks)
+        }
+    }
+}
+
+/// The bytes of a request's pictures, in the order of its markers. Only a `data:` URL is read: a picture at an http
+/// address would mean the server fetching it, and it does not.
+fn take_pictures(msgs: &[Value]) -> Result<Vec<Vec<u8>>, String> {
+    images_of(msgs)
+        .iter()
+        .map(|u| {
+            if u.starts_with("http://") || u.starts_with("https://") {
+                return Err("a picture has to arrive as a data: URL: the server does not fetch addresses".to_string());
+            }
+            b64(u.split_once(',').map_or(u.as_str(), |(_, b)| b).trim())
+                .ok_or_else(|| "a picture's base64 could not be read".to_string())
+        })
+        .collect()
+}
+
 pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
     // TORC_TOKENIZER=<original model> with TORC_VOCAB_MAP=<a u32 per model id: the original's id> runs a
     // vocabulary-sliced model (an English-only Flash Next, for example) through the original model's tokenizer
@@ -1266,18 +1516,22 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
         Some((Some("deepseek2"), Some("glm4"))) => Chat::Glm,
         Some((Some("deepseek2"), Some("kimi-k2"))) => Chat::Kimi,
         Some((Some("lfm2moe"), _)) => Chat::Lfm2,
-        Some((_, Some("qwen4"))) => Chat::Qwen4,
+        Some((Some("bailingmoe3"), _)) => Chat::Ling,
+        // Qwen4's own tokenizer, not its architecture: Flash Next is qwen4exp too, with Qwen's tokenizer and prompt
+        Some((Some("qwen4exp"), Some("qwen4"))) => Chat::Qwen4,
         _ => Chat::Qwen,
     });
-    // "</s>": a SentencePiece model's end of sequence (ERNIE 4.5); "<|user|>" and "<|observation|>": GLM's turn ends.
-    // The Qwen vocabularies have none of these tokens
+    // the turn ends: ChatML's end of message, GLM's next role tag, Ling's role end. The Qwen vocabularies have none
+    // of these tokens
     let glm_stops: &[&str] = if chat() == Chat::Glm { &["<|user|>", "<|observation|>"] } else { &[] };
+    let ling_stops: &[&str] = if chat() == Chat::Ling { &crate::models::bailing::chat::STOP_TAGS } else { &[] };
     // Moonlight's turns end in <|im_end|>; its end of sequence (tokenizer.ggml.eos_token_id) stops a reply too
     let kimi_eos =
         if chat() == Chat::Kimi { meta.as_ref().and_then(|mm| mm.u32("tokenizer.ggml.eos_token_id")) } else { None };
     let stops = ["<|im_end|>", "<|endoftext|>", "</s>"]
         .iter()
         .chain(glm_stops)
+        .chain(ling_stops)
         .filter_map(|s| tok.find(s))
         .chain(kimi_eos)
         .collect();
@@ -1287,11 +1541,12 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
     let (open_tag, close_tag) = match chat() {
         Chat::Lfm2 => crate::models::lfm2::chat::CALL_TAGS,
         Chat::Glm => crate::models::glm::chat::CALL_TAGS,
+        Chat::Ling => crate::models::bailing::chat::CALL_TAGS,
         _ => super::chat::CALL_TAGS,
     };
     let (e_tok_find_open, e_tok_find_close) = (tok.find(open_tag), tok.find(close_tag));
-    // on one machine the NPU's hot experts come from this machine's own usage of the model (npu.rs)
-    crate::npu::own_usage(!crate::switches::given("TORC_PIPE"));
+    // the NPU's hot experts come from this machine's own usage of the model (npu.rs), on one machine or two
+    crate::npu::own_usage(true);
     let m = crate::Model::load(path, ctx as u32).unwrap_or_else(|e| {
         eprintln!("torc-server: {e}");
         std::process::exit(1)
@@ -1325,14 +1580,16 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
     let name = name.unwrap_or_else(|| {
         std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
     });
+    // TORC_MMPROJ=<a vision projector file> gives the server a vision tower. A request that carries a picture then
+    // runs through it, and the rows replace the embeddings of the prompt's image placeholders (Engine::apply_images);
+    // a request with a picture without the switch is refused rather than answered from the text alone.
+    let (tower, marks) = vision_and_marks(&tok, m.h.n_deepstack);
     let metrics = crate::switches::get("TORC_METRICS")
         .filter(|p| !p.is_empty())
         .and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
     let mut e = Engine {
         m,
         tok,
-        mm: None,
-        images: Vec::new(),
         nv,
         stops,
         seen: Vec::new(),
@@ -1350,6 +1607,9 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
         sysmark: None,
         tailmark: None,
         kept: 0,
+        tower,
+        marks,
+        pictures: Vec::new(),
         saved: Vec::new(),
         turns: 0,
         touched: false,
@@ -1358,28 +1618,17 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
         mtp_d: 0,
         pl: crate::plan::planner(),
         timed: (0, 0.0, 0.0, 0, 0.0),
+        one_call: false,
     };
-    let meta = format::meta::Meta::parse(&e.m.w.file.metadata).ok();
-    // TORC_MMPROJ=<mmproj .gguf>: images in requests (vision.rs); the Qwen chat format only
-    if let Some(p) = crate::switches::get("TORC_MMPROJ").filter(|p| !p.is_empty()) {
-        match (qwen_format() && !e.m.piped(), e.tok.find("<|image_pad|>"), vision::Mmproj::open(&p)) {
-            (true, Some(pad), Ok(mp)) if mp.out_dim() == e.m.h.d_model as usize => {
-                // the model's M-RoPE sections (rotation pairs for time, height, width), when its file gives them
-                if let Some(s) = meta.as_ref().and_then(|mm| mm.ints(&mm.arch_key("rope.dimension_sections")))
-                    && s.len() >= 3
-                {
-                    vision::set_sections([s[0] as usize, s[1] as usize, s[2] as usize]);
-                }
-                eprintln!("torc-server: vision on ({p}, at most {} rows an image)", vision::max_rows());
-                e.mm = Some((mp, pad));
-                vision::set_enabled(true);
-            }
-            (_, _, Ok(_)) => eprintln!("torc-server: TORC_MMPROJ ignored: this model has no matching image tokens"),
-            (_, _, Err(x)) => eprintln!("torc-server: TORC_MMPROJ ignored: {x}"),
-        }
-    }
     // MTP drafts are on by default for the qwen35moe and qwen3next blocks, and off for qwen4exp's (Flash Next)
-    e.mtp_d = if e.m.mtp_std() { crate::switches::num("TORC_MTP").unwrap_or(8).min(16) } else { 0 };
+    e.mtp_d = if e.m.mtp_std() {
+        crate::switches::num("TORC_MTP").unwrap_or(8).min(16)
+    } else if e.m.has_mtp_hc() {
+        // the qwen4exp sidecar head: off unless TORC_MTP names a width (its drafts ride the hc streams)
+        crate::switches::num("TORC_MTP").unwrap_or(0).min(16)
+    } else {
+        0
+    };
     eprintln!(
         "torc-server: MTP drafts {}",
         if e.mtp_d > 0 { format!("on (up to {} a pass, planned)", e.mtp_d) } else { "off".to_string() }

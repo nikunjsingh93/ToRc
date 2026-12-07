@@ -11,6 +11,14 @@ Copyright (c) 2023-2026 The ggml authors. MIT licence: https://github.com/ggml-o
   `ggml-common.h`), copied as data by `scripts/gen_ggml_tables.py`, since they define the formats.
 - `model/src/chat/uniflags.rs` - the Unicode category ranges, generated from llama.cpp's `src/unicode-data.cpp` (itself generated from the Unicode Character Database).
 - The quantised block layouts, their reference dequantisation and dot-product orders (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ3_S, Q8_K, MXFP4, and Q2_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ1_M, whose portable kernels follow ggml's `ggml_vec_dot_*_q8_K` functions) and the GGUF file format are implemented from ggml's definitions, which the comments cite where they are used.
+- `kernels/src/platform/cpu/x86mm.rs` - the AVX2 forms of the K-quant, IQ4_XS and IQ3_S products (the signed byte
+  product as in `mul_sum_i8_pairs`, the scales applied by madd as in `ggml_vec_dot_q3_K_q8_K` and its siblings) follow
+  ggml's.
+- `model/src/vision/pixel.rs` - the image resize follows llama.cpp's `tools/mtmd` `resize_pillow` (itself after
+  Pillow's resampling), and `model/src/vision/fixtures/test-1.jpeg` is llama.cpp's `tools/mtmd/test-1.jpeg`, used as
+  test data.
+- `model/src/models/qwen/dflash.rs` - the DFlash drafter takes llama.cpp's driver (`common/speculative.cpp`) as its
+  reference.
 - `kernels/src/platform/npu/ggml.rs` - declarations of ggml's C API (function signatures and enum values from `ggml.h`), used to call a ggml build at run time.
 - `model/src/models/gemma/npu_gemma.rs` - Gemma 4's graph for the NPU follows llama.cpp's `src/models/gemma4.cpp` and its `build_moe_ffn`. `model/src/models/gemma/gemma_mtp.rs` - Gemma 4's draft model follows llama.cpp's `src/models/gemma4-assistant.cpp` and `common/speculative.cpp`.
 - `model/src/models/qwen/hc.rs` `to_bf16` rounds as ggml's `ggml_compute_fp32_to_bf16`. The eight-lane horizontal sums in `kernels/src/platform/cpu/x86.rs`, `x86dot.rs` and `model/src/layers/moe.rs` add the lanes in the order of ggml's `hsum_float_8`.
@@ -93,6 +101,44 @@ dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 ```
 
+## Pillow (MIT-CMU)
+
+`model/src/vision/pixel.rs` - the image resize follows llama.cpp's `resize_pillow` (above), which is adapted from Pillow's
+`src/libImaging/Resample.c` (https://github.com/python-pillow/Pillow). Pillow's licence text:
+
+```
+The Python Imaging Library (PIL) is
+
+    Copyright © 1997-2011 by Secret Labs AB
+    Copyright © 1995-2011 by Fredrik Lundh and contributors
+
+Pillow is the friendly PIL fork. It is
+
+    Copyright © 2010 by Jeffrey 'Alex' Clark and contributors
+
+Like PIL, Pillow is licensed under the open source MIT-CMU License:
+
+By obtaining, using, and/or copying this software and/or its associated
+documentation, you agree that you have read, understood, and will comply
+with the following terms and conditions:
+
+Permission to use, copy, modify and distribute this software and its
+documentation for any purpose and without fee is hereby granted,
+provided that the above copyright notice appears in all copies, and that
+both that copyright notice and this permission notice appear in supporting
+documentation, and that the name of Secret Labs AB or the author not be
+used in advertising or publicity pertaining to distribution of the software
+without specific, written prior permission.
+
+SECRET LABS AB AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS
+SOFTWARE, INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS.
+IN NO EVENT SHALL SECRET LABS AB OR THE AUTHOR BE LIABLE FOR ANY SPECIAL,
+INDIRECT OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
+LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE
+OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+PERFORMANCE OF THIS SOFTWARE.
+```
+
 ## LLVM runtime (Windows on ARM builds)
 
 A Windows on ARM build made with llvm-mingw needs its `libunwind.dll` beside the executables. libunwind is part of the LLVM project, under the Apache License 2.0 with LLVM Exceptions (https://llvm.org/LICENSE.txt): if you pass your build on to others with that DLL, include that licence with it. The Windows on ARM zip does, in THIRD-PARTY-DLLS.md, with the licence of the WebView2Loader.dll beside it.
@@ -121,6 +167,16 @@ https://github.com/Niko1221/Strata
 - `model/src/models/qwen/forward.rs` `read_ahead` (TORC_READ_AHEAD, off by default): guessing a layer's experts by applying its
   gate to the previous layer's state is from A. Eliseev and D. Mazur, "Fast Inference of Mixture-of-Experts Language
   Models with Offloading", 2023 (arXiv:2312.17238).
+- `model/src/runtime/ecache.rs` - keeping the experts a model uses most in memory, and warming the expert cache from
+  a record of past use, are described by Eliseev and Mazur (above), by MoE-Infinity (Xue et al., 2024,
+  arXiv:2401.14361) and by PowerInfer (Song et al., 2023, arXiv:2312.12456).
+- `TORC_ATTN_FAST` (fattn.rs, off by default): attention scores as an exact integer product against the 8-bit keys,
+  the query rounded to sixteen bits, is the technique of SageAttention (Zhang et al., 2024, arXiv:2410.02367), which
+  quantises Q and K to int8.
+- The attention cache's default format (TORC_KV), int8 with a scale per row: an 8-bit cache beside the 16-bit one, as
+  llama.cpp has offered since its q8_0 cache (PR #4312).
+- `TORC_NPU_MIN_N`: a smallest block before work goes to an accelerator, as llama.cpp's
+  `GGML_OP_OFFLOAD_MIN_BATCH` (PR #18535).
 
 ## Qwen chat template
 

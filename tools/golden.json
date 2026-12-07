@@ -63,6 +63,26 @@
       "prompt": "bench/lb_alice.txt",
       "n": 12,
       "block": 0
+    },
+    {
+      "name": "ling-3.0-tiny tokens",
+      "file": "Ling-3.0-tiny-Q4_K_M.torc",
+      "prompt": "bench/lb_alice.txt",
+      "n": 48,
+      "block": 0,
+      "hash": {
+        "x86_64": "83d1366ba5254b307833bc4f8b2379dc36a7c47e9ae314518805b2237cd4fa10"
+      }
+    },
+    {
+      "name": "ling-3.0-tiny blocks",
+      "file": "Ling-3.0-tiny-Q4_K_M.torc",
+      "prompt": "bench/lb_alice.txt",
+      "n": 512,
+      "block": 64,
+      "hash": {
+        "x86_64": "c655aa2364521b44f39eeed70d71f0450aaf3b2825f2605b65f7695ed0046039"
+      }
     }
   ]
 }

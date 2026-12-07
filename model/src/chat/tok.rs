@@ -429,6 +429,7 @@ impl Bpe {
             | ("gpt2", "glm4")
             | ("gpt2", "lfm2")
             | ("gpt2", "kimi-k2")
+            | ("gpt2", "bailingmoe2")
             | ("gpt2", "gpt-4o")
             | ("gpt2", "inkling2") => (true, false),
             ("gemma4", _) | ("llama", _) => (false, false),
@@ -502,7 +503,8 @@ impl Bpe {
             gpt2,
             marks,
             digits,
-            // as llama.cpp's ignore_merges: a word that is a token as it stands goes out as that token
+            // qwen4 sets llama.cpp's ignore_merges: a word that is a whole vocabulary token is that token, no
+            // merging around it; every other word still merges by rank. Same as the lfm2 (llama3) whole-word path.
             whole_words: llama3 || pre == "qwen4",
             kimi,
             gpt4o,
@@ -747,8 +749,13 @@ impl Bpe {
         }
     }
 
+    /// A token's id by its text, only for a string the tokenizer matches whole (a control, user-defined or unknown
+    /// token): the ones `encode` with specials on turns into that one id. An ordinary vocabulary entry that reads like
+    /// a marker ("<role>" in Ling's) is text split like any other, and None is what stops a caller treating it as a
+    /// token of its own.
     fn find(&self, s: &str) -> Option<u32> {
-        self.ids.get(s.as_bytes()).copied()
+        let id = self.ids.get(s.as_bytes()).copied()?;
+        matches!(self.kind[id as usize], T_CONTROL | T_USER_DEFINED | T_UNKNOWN).then_some(id)
     }
 }
 

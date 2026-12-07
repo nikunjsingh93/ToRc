@@ -46,6 +46,9 @@ pub struct Mla {
     pub kpad: usize,
     /// attn_v_b is Q8_0 with whole 256-blocks per row: its rows are used from the file as they are
     pub vb_q8: bool,
+    /// bailingmoe3 (Ling): a per-head output gate `attn_gate` (n_head rows of d_model), sigmoid'd and multiplied onto
+    /// each head's latent attention output before attn_v_b (llama.cpp bailingmoe3.cpp's attn_gate). Empty: no gate
+    pub gate: Vec<f32>,
 }
 
 const Q8_0: u32 = 8;
@@ -99,6 +102,12 @@ impl Mla {
         };
         let vb_q8 = tv.t.ty == Q8_0 && d.kv_lora % 256 == 0;
         let v_b = if vb_q8 { Vec::new() } else { f32_matrix(w, &lay("attn_v_b.weight"))?.0 };
+        // the output gate is optional: only bailingmoe3's MLA layers carry attn_gate (quantised in the file, so it
+        // goes through the dequantising reader rather than f32s)
+        let gate = match w.tensor(&lay("attn_gate.weight")) {
+            Some(t) if t.t.dims[1] as usize == nh => f32_matrix(w, &lay("attn_gate.weight"))?.0,
+            _ => Vec::new(),
+        };
         Ok(Mla {
             l,
             d,
@@ -109,6 +118,7 @@ impl Mla {
             kb_q8,
             kpad,
             vb_q8,
+            gate,
         })
     }
 }
@@ -170,6 +180,7 @@ pub fn mla_block(
     let half = nr / 2;
     kv.gpu_lo = kv.gpu_lo.min(pos0 as usize);
     let (cap, wide) = (kv.cap, !kv.k16.is_empty());
+    let sh = kv.v_eq_k;
     let (kp, vp) = (SyncPtr::new(&mut kv.k[..]), SyncPtr::new(&mut kv.v[..]));
     let (k16p, v16p) = (SyncPtr::new(&mut kv.k16[..]), SyncPtr::new(&mut kv.v16[..]));
     let (ksp, vsp) = (SyncPtr::new(&mut kv.k_scale[..]), SyncPtr::new(&mut kv.v_scale[..]));
@@ -209,10 +220,14 @@ pub fn mla_block(
                 if !wide {
                     let s = crate::attn::quant8(r, kp.slice(p * lat, lat));
                     *ksp.at(p) = s;
-                    *vsp.at(p) = crate::attn::quant8(r, vp.slice(p * lat, lat));
+                    if !sh {
+                        *vsp.at(p) = crate::attn::quant8(r, vp.slice(p * lat, lat));
+                    }
                 } else {
                     *ksp.at(p) = crate::attn::quant16(r, k16p.slice(p * lat, lat));
-                    *vsp.at(p) = crate::attn::quant16(r, v16p.slice(p * lat, lat));
+                    if !sh {
+                        *vsp.at(p) = crate::attn::quant16(r, v16p.slice(p * lat, lat));
+                    }
                 }
             }
         }
@@ -249,6 +264,23 @@ pub fn mla_block(
     });
     let nb = vw / QK;
     let mut hq8 = crate::scratch::q8("mla.hq", n * nb);
+    // bailingmoe3's per-head output gate: sigmoid(attn_gate x) onto each head's attn_v_b output before quantising
+    if !m.gate.is_empty() {
+        let mut g = buf("mla.gate", n * nh);
+        let tg = w.need(&lay("attn_gate.weight"))?;
+        crate::moe::apply_group_multi(&mut [(Mat::of(&tg), &mut g[..])], xq, n);
+        for v in g.iter_mut() {
+            *v = crate::ops::sigmoid(*v);
+        }
+        for t in 0..n {
+            for hh in 0..nh {
+                let gv = g[t * nh + hh];
+                for e in hv[t * vw + hh * d.vd..t * vw + (hh + 1) * d.vd].iter_mut() {
+                    *e *= gv;
+                }
+            }
+        }
+    }
     for t in 0..n {
         kops::q8k_quantize(&hv[t * vw..(t + 1) * vw], hq8.sub_mut(t * nb..(t + 1) * nb));
     }

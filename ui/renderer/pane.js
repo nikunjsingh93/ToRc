@@ -223,6 +223,7 @@ async function unload() {
   setStatus('Unloading', true);
   await window.torc.unload();
   S.loaded = null;
+  S.vision = false;
   S.asWorker = false;
   setStatus('No model loaded', false);
   render();

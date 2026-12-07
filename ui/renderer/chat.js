@@ -114,6 +114,7 @@ function turnNode(turn, old, last) {
   const d = el('div', `turn ${turn.role}${old ? ' old' : ''}`);
   d.append(el('div', 'who', user ? 'You' : S.chat.model || S.loaded || 'Model'));
   for (const file of turn.files || []) d.append(el('span', 'badge file', file));
+  for (const pic of turn.images || []) d.append(imageChip(pic));
   for (const use of turn.used || []) d.append(toolUseNode(use));
   let think = null;
   if (turn.thinking || (last && !user && S.busy)) {
@@ -170,6 +171,12 @@ function renderTerminal() {
     if (turn.role === 'user') {
       line('p', `> ${turn.text}`);
       for (const file of turn.files || []) line('d', `  + ${file}`);
+      // a picture is a line too, and a click opens it in the system's own viewer
+      for (const pic of turn.images || []) {
+        const l = line('d', `  + picture ${pic.name}`);
+        l.classList.add('pic');
+        l.onclick = () => pic.path && window.torc.openFile(pic.path);
+      }
       return;
     }
     for (const use of turn.used || []) line('d', `[${use.name}] ${use.result}`);
@@ -249,6 +256,10 @@ function history() {
       // kept even when empty (a reply that ran out of room while thinking), so two user messages never follow each
       // other
       messages.push({ role: 'assistant', content: turn.text || '' });
+    } else if (turn.images && turn.images.length) {
+      // a message with pictures: each picture as an image part, then the text
+      const parts = turn.images.map((p) => ({ type: 'image_url', image_url: { url: p.url } }));
+      messages.push({ role: turn.role, content: [...parts, { type: 'text', text: turn.content || turn.text || '' }] });
     } else if (turn.text || turn.content) messages.push({ role: turn.role, content: turn.content || turn.text });
   }
   if (chat.compact) {
@@ -285,18 +296,20 @@ async function send() {
 
   const chat = S.chat;
   const files = S.files.splice(0);
+  const images = S.images.splice(0);
   const content = files.map((f) => `File ${f.name}:${NL}${f.text}${NL}${NL}`).join('') + text;
   // room for the reply is what is left of the context after this message
   const room = ctxSize() - (chat.used || 0) - Math.ceil(content.length / CHARS_PER_TOKEN) - 256;
   if (room < 256) {
     S.files = files;
+    S.images = images;
     return toast(
       'That is more than this chat’s context has room for. Compact the chat, start a new one, or load the model ' +
       'with a bigger context.',
     );
   }
 
-  chat.turns.push({ role: 'user', text, files: files.map((f) => f.name), content });
+  chat.turns.push({ role: 'user', text, files: files.map((f) => f.name), content, images });
   if (!chat.title) chat.title = text.length > 48 ? `${text.slice(0, 47)}…` : text;
   const messages = history();
   const reply = { role: 'assistant', text: '', thinking: '', used: [] };
@@ -336,7 +349,8 @@ async function send() {
     $('input').value = text;
     // the turn's files go back in front of any attached while it ran
     S.files = files.concat(S.files);
-    $('files').replaceChildren(...S.files.map((f) => el('span', 'badge file', f.name)));
+    S.images = images.concat(S.images);
+    $('files').replaceChildren(...S.files.map((f) => el('span', 'badge file', f.name)), ...S.images.map(imageChip));
     setStatus(nothing ? 'Stopped' : `The engine could not answer: ${r.error}`, false);
     return render();
   }
@@ -450,8 +464,42 @@ async function keep() {
   }
 }
 
-// Attaches text files by where they are on disk.
+// A picture of a message: its name, and a click opens it in the system's own viewer.
+function imageChip(pic) {
+  const chip = el('span', 'badge file image', pic.name);
+  chip.title = 'Open the picture';
+  chip.onclick = () => pic.path && window.torc.openFile(pic.path);
+  return chip;
+}
+
+// Attaches pictures (JPEG or PNG) by where they are on disk, for a model loaded with Vision.
+async function attachImages(paths) {
+  if (!S.vision) return toast('Load a model with Vision ticked to attach pictures');
+  for (const p of paths || []) {
+    const r = await window.torc.readImage(p);
+    if (!r.ok) {
+      toast(`${baseName(p)}: ${r.error}`);
+      continue;
+    }
+    const pic = { name: r.name, path: r.path, url: r.url };
+    S.images.push(pic);
+    $('files').append(imageChip(pic));
+  }
+}
+
+// The Image button: on for an engine that reads pictures.
+function showImage() {
+  const b = $('btnImage');
+  b.disabled = !S.vision;
+  b.classList.toggle('soon', !S.vision);
+  b.title = S.vision ? 'Attach pictures (JPEG or PNG)' : 'Load a model with Vision to attach pictures';
+}
+
+// Attaches text files by where they are on disk; a picture among them goes the way the Image button sends it.
 async function attachPaths(paths) {
+  const pictures = paths.filter((p) => /\.(jpe?g|png)$/i.test(p));
+  if (pictures.length) await attachImages(pictures);
+  paths = paths.filter((p) => !pictures.includes(p));
   for (const p of paths) {
     const r = await window.torc.readText(p);
     if (!r.ok) {
@@ -495,6 +543,7 @@ function isOss() {
 
 // The Thinking button's label, from the setting (for gpt-oss, its Effort).
 function showThinking() {
+  showImage();
   const t = (S.settings && S.settings.thinking) || 'default';
   const e = (S.settings && S.settings.effort) || 'default';
   $('btnThink').textContent = isOss() ? `Effort: ${e}` : `Thinking: ${t}`;

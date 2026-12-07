@@ -290,8 +290,8 @@ mod imp {
         if TIER.get().is_some() || !configure() {
             return;
         }
-        // on one machine (own_usage): a model with no expert cache has its routes counted for the usage file, and the
-        // hot experts come from that file when no profile is named
+        // with own_usage (torc-server, and a pipeline's worker): a model with no expert cache has its routes counted
+        // for the usage file, and the hot experts come from that file when no profile is named
         let own = super::OWN.load(std::sync::atomic::Ordering::Relaxed);
         super::OWN_COUNT.store(own && w.cache.is_none(), std::sync::atomic::Ordering::Relaxed);
         // hot experts: TORC_NPU_PROFILE=<counts file>, and TORC_NPU_HOT=k per layer, else the tuned or imported
@@ -564,11 +564,15 @@ pub fn stats() -> Option<(f64, u64)> {
 struct Use {
     /// [layer][expert], grown as layers appear
     counts: Vec<Vec<u32>>,
+    /// the tokens counted, at the first layer this machine records (0 on one machine, its first layer on a
+    /// pipeline's worker)
     tokens: u64,
+    first: u32,
     routes: Vec<u8>,
 }
 
-static USE: std::sync::Mutex<Use> = std::sync::Mutex::new(Use { counts: Vec::new(), tokens: 0, routes: Vec::new() });
+static USE: std::sync::Mutex<Use> =
+    std::sync::Mutex::new(Use { counts: Vec::new(), tokens: 0, first: u32::MAX, routes: Vec::new() });
 
 fn counting() -> (bool, bool) {
     static ON: std::sync::LazyLock<(bool, bool)> = std::sync::LazyLock::new(|| {
@@ -598,7 +602,10 @@ pub fn record(layer: u32, routes: &[Vec<(usize, f32)>]) {
                 u.counts[l][e] += 1;
             }
         }
-        if layer == 0 {
+        if u.first == u32::MAX {
+            u.first = layer;
+        }
+        if layer == u.first {
             u.tokens += routes.len() as u64;
         }
     }
@@ -615,9 +622,10 @@ pub fn record(layer: u32, routes: &[Vec<(usize, f32)>]) {
     }
 }
 
-/// own_usage(true), set by torc-server when it serves on one machine: this machine's usage file is then the hot
-/// experts' profile when none is named, and load() switches OWN_COUNT on for a model with no expert cache, whose
-/// routes nothing else would count (with a cache, the cache keeps the usage file itself).
+/// own_usage(true), set by torc-server and by a pipeline's worker (torc-run serve-pipe): this machine's usage file is
+/// then the hot experts' profile when none is named, and load() switches OWN_COUNT on for a model with no expert cache,
+/// whose routes nothing else would count (with a cache, the cache keeps the usage file itself). On two machines each
+/// counts and takes the hot experts of its own layers (load builds only those).
 static OWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static OWN_COUNT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

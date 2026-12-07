@@ -208,7 +208,13 @@ fn experts_of(g: &Gguf, l: u32, n_used: u32) -> Result<Option<LayerExperts>> {
 /// qwen forward does: moe.rs MoeLayer::load). For a layer without expert tensors (every layer of qwen35, the leading
 /// dense layers of ernie4_5-moe), the converter gathers its ffn_gate, ffn_up and ffn_down into a one-expert record.
 fn dense_as_expert(arch: &str) -> bool {
-    arch == "qwen35" || arch == "ernie4_5-moe" || arch == "deepseek2" || arch == "lfm2moe"
+    arch == "qwen35"
+        || arch == "qwen3vl"
+        || arch == "ernie4_5-moe"
+        || arch == "deepseek2"
+        || arch == "lfm2moe"
+        || arch == "bailingmoe3"
+        || arch == "dflash"
 }
 
 const DENSE_SUFFIXES: [&str; 3] = ["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"];
